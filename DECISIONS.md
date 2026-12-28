@@ -183,6 +183,8 @@ Negative tests. Each of these attempts must be blocked; if one gets through, it'
 
 - a shop marks a handover on a slice it never accepted → blocked
 
+- a shop marks a handover quantity larger than the quantity it accepted → blocked
+
 - a shop marks a handover twice for the same slice → blocked
 
 - a shop reads or changes another shop's slice → blocked
@@ -200,4 +202,4 @@ Tests assert that every failure case produces the customer message from the tabl
 - **Authorization expiry**: holds last ~7 days, not two weeks; store `capture_before` and reconcile before it, and keep the handover deadline shorter than this window.
 - **Refunds that fail after being reported**: a refund can still fail after Stripe reports it as succeeded, so a customer may be told it's complete and then corrected.
 - **Customer can't be reached or refuses the goods**: not decided. The rules here only cover the driver failing to deliver, not the customer failing to receive.
-- **Human review**: a handover the shop never accepted, a repeated handover, or a quantity above what the shop accepted needs a person to look at it, so these should go to customer support. Not decided: whether this is built in this version, what happens to the slice's money during a review, and whether an over-quantity handover is blocked or only flagged.
+- **Human review**: a handover the shop never accepted, a repeated handover, or a quantity above what the shop accepted needs a person to look at it, so these should go to customer support. Not decided: whether this is built in this version, and what happens to the slice's money during a review.
