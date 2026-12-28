@@ -1,0 +1,203 @@
+# OneCart 
+
+## Summary
+
+Onecart is a backed for a marketplace where a user can order from multiple independent shops. A customer generally orders across one or more shops, pays once, with each shop either accepting or rejecting it's respective order and one driver collects it. Here the focus is on transactions between the users of this app and not on vehicle routing, hence the single driver assumption. The working principle that must always stay true is: `A shop is owed exactly what it handed over, and a customer never pays more than the value of what they received.` The whole design keeps both halves true, using an append-only ledger where money entries are added, never edited. 
+
+A working example that is used throughout the document is as follows:
+```
+One order, three shops — > A: $5, B: $3, C: $2** ($10 total).
+```
+
+Terms used throughout this doc:
+
+a.) **Authorization** : the bank holds the order total on the customer's card at checkout; no money moves, and the hold expires
+
+b.) **Handover**: The shop gives the goods to the driver, confirmed by both sides; this is the event that makes a shop owed money.
+
+c.) **Capture**: the single moment the held money is actually taken, after every slice is decided, for the handed-over value only; anything not captured is released, never charged. 
+
+## Decisions taken 
+
+### 1: Authorize at checkout, capture once at resolution, partially, for handed-over-not-failed value 
+
+We authorize at checkout. Once authorization and checkout is done we start on *deciding* the per slice order by store. Deciding means that the state of the order for that slice becomes known i.e. each one handed over, rejected, timed out, canceled, driver-dropped with no replacement or any further state that we encounter. Once state of all slice have been *decided* we do the capture of the sum of the amount Non-Failed slices's prices. 
+
+I tested partial capture on the test account. Authorized 1000($10, stripe has amount by the smallest currency i.e. cents in our case), captured amount_to_capture=800 → status: succeeded, amount_received: 800, amount_capturable: 0, and the remaining hold was released automatically —-> refund_count: 0, no refund created.
+
+A second capture is refused ("the remainder of the authorized amount has been released"). So one partial capture charges exactly the delivered value and leaves nothing to refund for rejected or non-handed-over slices. Rejections and timeouts cost the customer nothing — they are released, not refunded.
+
+Costs and Compromise: 
+
+The customer and the shops has to wait for the slowest one to get a release and recieve payment respectively. This is a customer experience problem. 
+
+Because we take the money with a single capture for the whole order, a failed capture leaves the entire handed-over amount uncollected, not just one shop's part. The platform retries until the card authorization expires; after that the hold is gone and the loss is final. The platform bears it, not the shops or the customer. The shops handed over their goods and have no say in payment timing. The customer never agreed to be billed after the fact. The platform chose deferred capture and owns the payment relationship, so the risk of that choice belongs to it. The shops are still owed in full and the customer is never charged.
+
+Other Ways considered and reasons I rejected them:
+- Capture full $10 at checkout, refund rejections. 
+ 
+  Rejected because: charges the customer for goods that may never move; puts "charge then refund" on the statement.
+
+- Capture full at first handover, refund the rest:
+
+  Rejected because: At first handover the rejected shops are already known (shops respond before a driver is assigned), so this charges for already-dead goods and corrects with refunds. 
+
+- Capture per shop at each handover (Stripe multicapture). 
+
+  Rejected because: the account is not eligible. Would do this if our account would have been eligible and it seems best way.
+
+
+### 2: Handover defines entitlement; two-sided confirmation; unproven = zero
+
+A shop is owed the value of whatever is handed to the driver. A **Handover** event is established by a two sided confirmation. The shop confirms by "Handover" event with driverID and the driver confirms by a "Received" event with shopID. If only one side confirms, the handover did not happen and the shop is owed nothing for it. If both confirm but with different quantities, the smaller quantity counts. 
+
+Dealing with Partial Handovers. The only way is to make partial handovers a first class citizen in the system. If a shop hands over only part of its order, you record exactly what was handed over and you can only charge for that part, never for the full order. This is an exception case. This should be an inventory management problem and be solved by the service that is reponsible for showing the customers what they can order but its not in scope of our system. However making partial handovers first class citizens does give a fall back for inconsistencies in upward systems.
+
+Costs and compromise: 
+
+If only one side confirms the handover, the shop is owed zero even though the goods may have moved. This is a real gap I accept, because we can only pay for what can be proven, not for what can't be checked.
+
+### 3: Owed ≠ charged; the platform loss account absorbs the gap
+
+The amount of money a shop is owed is the value of handed over goods to the driver. We call it Shop Entitlement. However, what the customer is charged is not always the sum of all Shop Entitlements. It is that sum minus any slice known to have failed by the time of capture. If the failure is known before capture, that slice is left out and never charged. If it happens after capture, the customer is refunded. Either way, the difference goes to a **dedicated platform loss account**, which keeps the ledger at sum zero.
+
+
+Why:
+
+The two money rules in the assignment stop agreeing the moment goods are handed over and then lost on the way. Now the shop really did hand over its goods, so it must be paid. But the customer never got those goods, so they must not pay. Both statements are true at once, and they point in opposite directions.
+
+If there is no third account, there is nowhere to put the difference. Every time a driver loses goods, you have to reopen the question "when do we capture?" and the design goes round in circles. With a third account i.e. a platform loss account, that difference has a home and both rules can hold at the same time:
+
+- **Money owed to shops = money captured − money refunded + platform loss**
+- **Money the customer paid = captured − refunded, and it is never more than the value of goods received**
+
+In this way we have solution to invalid state problem without breaking our invariant. 
+
+Take the following examples: 
+
+
+Take shops A ($5) and B ($3), both handed over. That is $8 of goods.
+
+| What happened | Captured | Refunded | Platform loss | Owed to shops | Customer pays |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Delivered normally | $8 | $0 | $0 | $8 | $8 |
+| A's goods lost before capture | $3 | $0 | $5 | $8 | $3 |
+| Delivery fails after capture | $8 | $8 | $8 | $8 | $0 |
+| Capture fails, goods delivered | $0 | $0 | $8 | $8 | $0 |
+
+
+Other Ways considered and reasons I rejected them:
+- Treating owed and charged as one number
+
+  Rejected because: This make the losses outside the ledger and makes what is owed by the store underiveable and breaks the `sum zero` state
+
+
+Cost: The platform really does lose money in the failure cases. But there is no way that we do not acknowledge this. 
+
+### Other decisions: 
+
+- RLS is the security boundary, not API checks: assume a valid JWT and known table names, since only RLS lives inside the database.
+
+- Put WITH CHECK on every UPDATE policy so a user can't reassign user_id or shop_id.
+
+- Cross-tenant operations re-derive authority from the JWT, never from a shop_id in the body.
+
+- Timeouts are events, not status updates: a slice_timed_out event keeps "ghosted us" distinguishable from "actively declined," same money outcome but different reputation and customer message.
+
+- Shops see an order only after the authorization succeeds. If the card is declined or the customer abandons payment, no shop ever sees it.
+
+- Shop response resolves before driver assignment, so a driver never arrives at a shop that hasn't accepted.
+
+- Late handover after timeout is refused, or you owe a shop for goods you never captured.
+
+- Two slices resolving together: lock the order row (SELECT … FOR UPDATE) before checking whether all slices are decided, or each transaction sees the other as unresolved and nobody captures.
+
+- One capture per order: unique constraint on the capture record, plus an idempotency key made from the order ID and attempt number. If the outcome is unknown, retry with the same key; after a definite failure, use the next attempt number. Stripe also refuses a second capture on the same authorization.
+
+- Cancellation resolves a slice immediately as not-handed-over.
+
+- Driver dropout resolves a slice only when no replacement driver will be assigned; otherwise the slice stays pending and its handover deadline pauses, because a shop with no driver to hand to must not time out.
+
+- Refund status is tracked from `refund.updated` and `refund.failed`, and a success is never reported to the customer until the webhook confirms succeeded.
+
+- Pending → failed triggers an automatic retry, then support escalation
+
+- Delivery proof is a timestamp, a geolocation, and a photo or signature. If a customer says an order never arrived, the platform decides on that evidence. Without proof, the customer is refunded and the platform absorbs the loss. With proof, the claim is rejected. The shop is owed the same either way.
+
+
+## When things go wrong
+
+| Trigger | Money | Shop owed | Customer sees |
+| :--- | :--- | :--- | :--- |
+| Shop rejects | Not captured; released | $0 | "Shop C rejected your items. You will not be charged the $2 for them. The rest of your order is not affected." |
+| Shop times out | Not captured; released | $0 | "Shop C did not respond. You will not be charged the $2 for its items. The rest of your order is not affected." |
+| Shop accepts but never hands over, or driver can't pick up | Not captured; released | $0 | "Shop B did not hand over your items. You will not be charged the $3 for them. The rest of your order is not affected." |
+| Shop hands over only part of its order | Only the handed-over value is captured | Handed-over value only | "Shop A could not supply all of your items. You will not be charged the $2 for the missing ones. The rest of your order is not affected." |
+| Customer cancels before any handover | Nothing captured; authorization cancelled | $0 | "Your order is cancelled and you will not be charged the $10." |
+| Customer cancels after A has handed over | A captured; the rest is released | A's handed-over value; others $0 | "Shop B's items are cancelled and you will not be charged the $3 for them. Shop A's items were already collected, so they are still coming and you will be charged $5." |
+| Driver disappears after collecting from A, before capture | A left out of the capture; platform loss absorbs | A's handed-over value | "Shop A's goods were lost in transit. You will not be charged the $5 for them. A replacement driver is being arranged to collect your remaining items from Shop B." |
+| No replacement driver assigned after first driver disappears | Nothing captured; authorization cancelled | A's handed-over value (platform loss absorbs); B owed $0 | "No replacement driver was available. Your order is cancelled and you will not be charged the $8." |
+| Delivery fails after capture | Captured, then refunded; platform loss absorbs | Handed-over value stands | "Your order from Shop A and Shop B could not be delivered. Your $8 refund is being processed." |
+| Customer says a delivered order never arrived | No proof: refunded, platform loss absorbs. Proof: no change | Handed-over value stands | **Accepted:** "We found no proof of delivery for your order from Shop A and Shop B. Your $8 refund is being processed." **Rejected:** "Your $8 order from Shop A and Shop B has proof of delivery: a time, a location, and a photo or signature. We will not refund it." |
+| Capture fails after handover | Nothing collected; retried until the authorization expires, then platform loss absorbs | Handed-over value stands | **Retrying:** "We could not take your $8 payment for Shop A and Shop B yet. Your order is still on its way and we are retrying the payment." **Final:** "We could not take your $8 payment for Shop A and Shop B and have stopped trying. You will not be charged for this order." |
+| Every shop rejects or times out | Nothing captured; authorization canceled | $0 | "No shop could fulfil your order. It is cancelled and you will not be charged the $10." |
+| Refund fails after being reported complete | Failure added as a new event; auto-retry | Unaffected | **Retrying:** "We told you your $8 refund was complete, but it failed. We are retrying it." **Final:** "Your $8 refund failed again. Support will contact you." |
+
+Exact terms: 
+- **released** = hold freed, never charged; 
+- **refunded** = charged then returned; 
+- **not charged** = nothing was ever captured. The customer is told which one applies.
+
+## Who can do what
+
+| Role | Sees | Can change |
+| :--- | :--- | :--- |
+| Customer | Own orders and all slices within them | Place order, cancel (full before any handover; partial after) |
+| Shop | Only its own slices | Accept/reject, mark handed over (with quantities) |
+| Driver | Only orders assigned to them | Mark picked up, mark delivered (with proof) |
+
+## How to prove?
+
+How would we prove that our 4 invariants hold true?
+
+**1.  Nobody pays for what they don't receive.**
+
+SQL check: `captured − refunded ≤ value of goods received` 
+Here "value of goods received" comes from a delivery event with that proof attached, counted per slice and not assumed from the order.
+
+**2. Each shop is owed what it handed over, nothing more**
+ 
+Two SQL checks:
+
+- **Per shop:** for every slice, `owed = value of the quantity both sides confirmed at handover`, calculated from the handover events and not from the ledger. No confirmed handover means owed must be $0.
+- **Whole order:** `sum(owed) = captured − refunded + platform_loss`
+
+The first proves each shop is owed the right amount. The second proves the ledger balances. Neither is enough alone.
+
+**3. People only see and change what's theirs — even calling the backend directly**
+
+Negative tests. Each of these attempts must be blocked; if one gets through, it's a bug:
+- a customer reads another customer's order, or any slice in it → blocked
+
+- a driver marks delivered on an order they don't own → blocked
+
+- a shop marks a handover on a slice it never accepted → blocked
+
+- a shop marks a handover twice for the same slice → blocked
+
+- a shop reads or changes another shop's slice → blocked
+
+and more tests like these. 
+
+**4. The customer always knows what's coming, what isn't, and what they paid.**
+
+Tests assert that every failure case produces the customer message from the table in section 3, and that the final order view shows each shop's outcome and the net amount the customer paid.
+
+## Not decided, and known gaps
+
+- **Driver takes goods, never confirms**: shop owed zero; defended (pay only what's provable), but not closed.
+- **Capture fails after handover**: the platform can lose the whole order amount (see decision 1). Accepted, not solved.
+- **Authorization expiry**: holds last ~7 days, not two weeks; store `capture_before` and reconcile before it, and keep the handover deadline shorter than this window.
+- **Refunds that fail after being reported**: a refund can still fail after Stripe reports it as succeeded, so a customer may be told it's complete and then corrected.
+- **Customer can't be reached or refuses the goods**: not decided. The rules here only cover the driver failing to deliver, not the customer failing to receive.
+- **Human review**: a handover the shop never accepted, a repeated handover, or a quantity above what the shop accepted needs a person to look at it, so these should go to customer support. Not decided: whether this is built in this version, what happens to the slice's money during a review, and whether an over-quantity handover is blocked or only flagged.
