@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(40);
+select plan(60);
 
 -- a: customer. d, e: drivers. 1, 2: members of shops A and B.
 create function pg_temp.u(c text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-00000000000' || c)::uuid $$;
@@ -108,8 +108,47 @@ select pg_temp.place('last', array[4]), pg_temp.accept('last'), pg_temp.claim('l
 select pg_temp.confirm('shop', '2', 'last', 2, '{"4": 0}');
 select pg_temp.confirm('driver', 'd', 'last', 2, '{"4": 0}');
 select is(pg_temp.message('last', 'slice_not_handed_over'), null, 'which is not sent when nothing else is coming');
+select is(pg_temp.message('last', 'nothing_handed_over'),
+  'Shop B did not hand over your items. Nothing remains to deliver, so your order is cancelled and you will not be charged.', 'the order''s message is');
 
--- Refusals. Dana has 3 deliveries by now.
+-- What becomes of the order
+create function pg_temp.state(p_name text) returns text language sql as $$
+  select o.status || ':' || (select string_agg(s.status, ',' order by s.shop_id) from public.order_slices s where s.order_id = o.id)
+         || ':' || (select a.status from public.driver_assignments a where a.order_id = o.id) from public.orders o where o.id = pg_temp.o(p_name) $$;
+select is(pg_temp.state('full'), 'open:handed_over,accepted:active', 'it stays open while a shop has not handed over');
+select is(pg_temp.state('differ'), 'out_for_delivery:handed_over,not_handed_over:active', 'it goes out after the last one, with what there is');
+select results_eq($$select o.delivery_deadline - now(), (select count(*)::int from order_events e where e.order_id = o.id and event_type = 'order_out_for_delivery' and driver_id = pg_temp.u('d'))
+  from orders o where id = pg_temp.o('differ')$$, $$values (interval '2 hours', 1)$$, 'and has 2 hours from then');
+select is(pg_temp.state('last'), 'cancelled:not_handed_over:cancelled', 'with nothing to deliver it is cancelled, and the driver is free');
+select is((select details_snapshot->>'reason' from order_events where order_id = pg_temp.o('last') and event_type = 'order_cancelled'), 'nothing_handed_over', 'with its reason');
+select ok(exists (select 1 from list_unreleased_holds() where stripe_payment_intent_id = 'pi_test_last'), 'the sweep will release the hold');
+
+select is(pg_temp.message('differ', 'order_out_for_delivery'), 'Your order is out for delivery and should arrive within 2 hours.', 'the customer is told it is on its way');
+select is((select string_agg(event_type, ' ' order by id) from notifications where order_id = pg_temp.o('differ')),
+  'driver_assigned slice_partially_handed_over slice_not_handed_over order_out_for_delivery', 'after hearing what is missing');
+
+-- The deadline
+select is_empty($$select * from expire_handovers() where order_id in (select id from t)$$, 'nobody times out early');
+select pg_temp.confirm('shop', '2', 'full', 2, '{"4": 1}');
+update order_slices set handover_deadline = now() where order_id = pg_temp.o('full');
+select results_eq($$select * from expire_handovers() where order_id in (select id from t)$$, $$select pg_temp.o('full'), pg_temp.slice('full', 2)$$, 'one side alone does not beat the deadline');
+select is_empty($$select * from expire_handovers() where order_id in (select id from t)$$, 'once');
+select is(pg_temp.state('full') || ' ' || pg_temp.owed('full', 2), 'out_for_delivery:handed_over,not_handed_over:active 0', 'the rest goes out, and shop B is owed nothing');
+select is(pg_temp.message('full', 'slice_not_handed_over'),
+  'Shop B did not hand over your items. You will not be charged the $2 for them. The rest of your order is not affected.', 'the agreed message');
+select is((select details_snapshot->>'reason' from order_events where slice_id = pg_temp.slice('full', 2) and event_type = 'slice_not_handed_over'), 'handover_timed_out', 'a timeout is told apart from an agreed zero');
+select pg_temp.place('silent'), pg_temp.accept('silent'), pg_temp.claim('silent');
+update order_slices set handover_deadline = now(), handover_paused_at = now() where order_id = pg_temp.o('silent');
+select is_empty($$select * from expire_handovers() where order_id in (select id from t)$$, 'a paused deadline does not run out');
+update order_slices set handover_paused_at = null where order_id = pg_temp.o('silent');
+select is((select count(*)::int from expire_handovers() where order_id in (select id from t)), 2, 'both shops time out in one run');
+select is(pg_temp.state('silent'), 'cancelled:not_handed_over,not_handed_over:cancelled', 'which cancels the order');
+select is((select string_agg(message_snapshot, ' | ') from notifications where order_id = pg_temp.o('silent') and event_type <> 'driver_assigned'),
+  'Shop A did not hand over your items. Shop B did not hand over your items. Nothing remains to deliver, so your order is cancelled and you will not be charged.', 'with one message that names both');
+
+select throws_ok($$select pg_temp.confirm('driver', 'd', 'silent', 1, '{"1": 2, "2": 1}')$$, 'P0001', 'this slice is not awaiting a handover', 'a driver who was just too late is told so');
+
+-- Refusals
 select pg_temp.place('refuse'), pg_temp.accept('refuse'), pg_temp.claim('refuse', 'e');
 select throws_ok($$select pg_temp.confirm('shop', '2', 'refuse', 1, '{"1": 2, "2": 1}')$$, '42501', 'slice not found', 'another shop cannot hand it over');
 select throws_ok($$select pg_temp.confirm('shop', 'e', 'refuse', 1, '{"1": 2, "2": 1}')$$, '42501', 'slice not found', 'nor can the driver, for the shop');
@@ -164,7 +203,8 @@ set constraints all immediate;
 select is((select count(*)::int from (select idempotency_key from ledger_entries group by 1 having sum(amount_cents) <> 0) x), 0, 'every movement sums to zero');
 select ok(not bool_or(has_function_privilege(r, f, 'EXECUTE')), 'the helpers are internal')
 from unnest(array['anon', 'authenticated', 'service_role']) r,
-     unnest(array['public.confirm_handover_side(uuid, text, jsonb)', 'public.complete_handover(uuid, uuid)', 'public.slice_deliverables(uuid)']) f;
+     unnest(array['public.confirm_handover_side(uuid, text, jsonb)', 'public.complete_handover(uuid, uuid)', 'public.slice_deliverables(uuid)',
+                  'public.settle_handovers(uuid, uuid[])', 'public.notify_not_handed_over(uuid)']) f;
 
 select * from finish();
 rollback;
