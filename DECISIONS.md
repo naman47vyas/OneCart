@@ -236,4 +236,5 @@ Tests assert that every failure case produces the customer message from the tabl
 - **Claims have no time window**: see above, provisional.
 - **No growing delay between retries**: a capture, refund or cancellation that keeps failing is tried again on every pass of the timer.
 - **A refund without any answer from Stripe for 23 hours**: it is not sent again, because Stripe forgets keys after 24 hours and a second request could pay out twice. A person has to look at it.
+- **Refunds left to support**: a refund that failed twice, or got no answer for 23 hours, shows up in `select * from list_refunds_needing_support();` with the customer, the amount and the PaymentIntent. Someone has to run it, and nothing marks a refund as settled by hand yet.
 - **Not tested end to end**: webhooks delivered by Stripe itself, and a 3DS challenge completed in a browser.

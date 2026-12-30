@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(54);
+select plan(60);
 
 -- a: customer. d, e: drivers. 1, 2: members of shops A and B.
 create function pg_temp.u(c text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-00000000000' || c)::uuid $$;
@@ -200,17 +200,24 @@ select ok(not record_refund_event('re_1', 'pending', null), 'and it does not go 
 select is(pg_temp.message('claims', 'refund_issued'), 'Your refund of $8 has been issued.', 'the agreed message');
 select is(pg_temp.ledger('claims'), 'order_clearing 0, platform_loss 800, shop_payable -1000, stripe_cash 200', 'owed 10 = captured 10 - refunded 8 + loss 8');
 
+create function pg_temp.support(p_name text) returns text language sql as $$
+  select l.reason || ' ' || l.amount_cents || ' ' || l.stripe_payment_intent_id || ' ' || coalesce(l.last_error_code, '-')
+  from public.list_refunds_needing_support() l where l.order_id = pg_temp.o(p_name) and l.refund_id = pg_temp.refund(p_name) and l.customer_id = pg_temp.u('a') $$;
+select is(pg_temp.support('claims'), null, 'a refund that worked is not support''s business');
+
 -- It fails after all, and again
 select ok(record_refund_event('re_1', 'failed', 'lost_or_stolen_card'), 'a success can still fail');
 select is(pg_temp.message('claims', 'refund_retrying'), 'We told you your $8 refund was complete, but it failed. We are retrying it.', 'the customer is corrected');
 select is(pg_temp.ledger('claims'), 'order_clearing -800, platform_loss 800, shop_payable -1000, stripe_cash 1000', 'and the money is back in the ledger');
 select results_eq($$select refund_key from start_refund(pg_temp.refund('claims'))$$, $$select pg_temp.rkey('claims', 2)$$, 'the next attempt has the next key');
 select ok(not record_refund_event('re_unknown', 'succeeded', null), 'somebody else''s refund changes nothing');
+select is(pg_temp.support('claims'), null, 'one failure is still ours to retry');
 select pg_temp.result('claims', 2, 're_2', 'pending');
 select ok(not record_refund_event('re_1', 'succeeded', null), 'nor does the refund that was replaced');
 select record_refund_event('re_2', 'failed', 'x');
 select is(pg_temp.message('claims', 'refund_failed'), 'Your $8 refund failed again. Support will contact you.', 'the second failure goes to support');
 select is_empty($$select 1 from list_pending_refunds() l where l.refund_id = pg_temp.refund('claims')$$, 'and is not tried again');
+select is(pg_temp.support('claims'), 'failed_twice 800 pi_test_claims x', 'where support finds it');
 
 -- The webhook overtakes the answer
 update driver_assignments set status = 'completed', ended_at = now() where status = 'active';
@@ -229,6 +236,16 @@ select pg_temp.result('quiet', 1, null, 'failed');
 select is((select count(*)::int from notifications where order_id = pg_temp.o('quiet') and event_type like 'refund%'), 0, 'a failure nobody heard a success about is retried quietly');
 insert into refund_attempts (refund_id, event_type, idempotency_key, created_at) values (pg_temp.refund('quiet'), 'started', pg_temp.rkey('quiet', 2), now() - interval '24 hours');
 select is_empty($$select 1 from list_pending_refunds() l where l.refund_id = pg_temp.refund('quiet')$$, 'a key Stripe may have forgotten is not used again');
+select is(pg_temp.support('quiet'), 'no_answer 200 pi_test_quiet lost_or_stolen_card', 'and support finds that one too');
+select pg_temp.result('quiet', 2, null, 'failed');
+select is(pg_temp.message('quiet', 'refund_failed') || ' / ' || pg_temp.support('quiet'),
+  'Your $2 refund failed again. Support will contact you. / failed_twice 200 pi_test_quiet lost_or_stolen_card', 'two refusals reach the customer and support, without a success before them');
+-- Every refund that is not finished is waiting for exactly one of: us, Stripe, or a person
+select is((select count(*)::int from refunds r where r.status in ('pending', 'failed')
+    and (r.id in (select refund_id from list_pending_refunds()))::int + (r.id in (select refund_id from list_refunds_needing_support()))::int
+      + (exists (select 1 from refund_attempts a where a.refund_id = r.id and a.event_type = 'pending'
+                 and not exists (select 1 from refund_attempts x where x.idempotency_key = a.idempotency_key and x.event_type in ('succeeded', 'failed'))))::int <> 1),
+  0, 'no refund falls between the lists');
 
 -- The payment first, then the claim
 select pg_temp.on_its_way('uncharged');
@@ -254,7 +271,7 @@ select throws_ok($$insert into refunds (payment_id, amount_cents) select id, 1 f
 
 select is((select count(*)::int from (select idempotency_key from ledger_entries group by 1 having sum(amount_cents) <> 0) x), 0, 'every movement sums to zero');
 select ok(bool_and(has_function_privilege('service_role', f, 'EXECUTE')) and not bool_or(has_function_privilege('authenticated', f, 'EXECUTE')), 'only the backend decides and refunds')
-from unnest(array['public.decide_claim(uuid, boolean, text, uuid)', 'public.list_pending_refunds()', 'public.start_refund(uuid)',
+from unnest(array['public.decide_claim(uuid, boolean, text, uuid)', 'public.list_pending_refunds()', 'public.list_refunds_needing_support()', 'public.start_refund(uuid)',
                   'public.record_refund_result(uuid, text, text, text, text)', 'public.record_refund_event(text, text, text)']) f;
 select * from finish();
 rollback;
