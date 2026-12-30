@@ -108,7 +108,11 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 
 - Shop response resolves before driver assignment, so a driver never arrives at a shop that hasn't accepted.
 
+- A shop responds once per slice; a slice is amended at most once, and a second amendment requires a new order.
+
 - Late handover after timeout is refused, or you owe a shop for goods you never captured.
+
+- Substitutions that exceed the original price are refused at offer time.
 
 - Two slices resolving together: lock the order row (SELECT … FOR UPDATE) before checking whether all slices are decided, or each transaction sees the other as unresolved and nobody captures.
 
@@ -118,11 +122,15 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 
 - Driver dropout resolves a slice only when no replacement driver will be assigned; otherwise the slice stays pending and its handover deadline pauses, because a shop with no driver to hand to must not time out.
 
+- `ended_at` on a driver assignment freezes what a past driver may still see.
+
+- Customers read `order_events` and `claims` through an RPC, not directly, because those rows hold the login IDs of shop staff, drivers and support.
+
 - Refund status is tracked from `refund.updated` and `refund.failed`, and a success is never reported to the customer until the webhook confirms succeeded.
 
 - Pending → failed triggers an automatic retry, then support escalation
 
-- Delivery proof is a timestamp, a geolocation, and a photo or signature. If a customer says an order never arrived, the platform decides on that evidence. Without proof, the customer is refunded and the platform absorbs the loss. With proof, the claim is rejected. The shop is owed the same either way.
+- Delivery proof is a timestamp, a geolocation, and a photo or signature. If a customer says an order never arrived, the platform decides on that evidence. The customer is refunded when delivery proof is disputed or absent, never automatically on a delivered record, and the platform absorbs the loss. The shop is owed the same either way.
 
 
 ## When things go wrong
