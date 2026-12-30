@@ -32,7 +32,8 @@ as $$
     join public.payments p on p.order_id = o.id
     where o.id = p_order_id
       and o.status = 'open'
-      and o.driver_deadline > now()
+      -- After a driver dropped out, only the search for a replacement counts.
+      and coalesce(o.replacement_deadline, o.driver_deadline) > now()
       and p.status = 'requires_capture'
       and (p.capture_deadline is null or p.capture_deadline > now() + interval '2 hours')
       and not exists (select 1 from public.driver_assignments a
@@ -52,6 +53,17 @@ as $$
                  where s.order_id = p_order_id and m.user_id = p_user_id);
 $$;
 
+-- A driver who gave an order up does not get it back.
+create function public.has_dropped_out(p_order_id uuid, p_driver_id uuid) returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (select 1 from public.driver_assignments a
+                 where a.order_id = p_order_id and a.driver_id = p_driver_id and a.status = 'dropped_out');
+$$;
+
 -- Orders on offer, for drivers only. The customer's address comes after the claim,
 -- from get_my_deliveries.
 create function public.get_available_orders()
@@ -61,17 +73,18 @@ stable
 security definer
 set search_path = ''
 as $$
-  select o.id, o.driver_deadline, count(*)::integer,
+  select o.id, coalesce(o.replacement_deadline, o.driver_deadline), count(*)::integer,
          jsonb_agg(jsonb_build_object('shop_name', s.shop_name_snapshot,
                                       'pickup_address', s.pickup_address_snapshot) order by s.shop_name_snapshot, s.id)
   from public.orders o
   join public.order_slices s on s.order_id = o.id and s.status = 'accepted'
-  where o.status = 'open' and o.driver_deadline > now()
+  where o.status = 'open' and coalesce(o.replacement_deadline, o.driver_deadline) > now()
     and public.is_awaiting_driver(o.id)
     and exists (select 1 from public.drivers d where d.user_id = (select auth.uid()))
     and not public.is_shop_member_of_order(o.id, (select auth.uid()))
+    and not public.has_dropped_out(o.id, (select auth.uid()))
   group by o.id
-  order by o.driver_deadline, o.id;
+  order by 2, 1;
 $$;
 
 -- First come, first served, and at most 3 active deliveries per driver. PT409 makes
@@ -100,6 +113,9 @@ begin
   if public.is_shop_member_of_order(p_order_id, v_driver.user_id) then
     raise exception 'you belong to a shop in this order' using errcode = '42501';
   end if;
+  if public.has_dropped_out(p_order_id, v_driver.user_id) then
+    raise exception 'you have already given up this delivery' using errcode = 'PT409';
+  end if;
 
   -- Always after the order. Two claims by one driver, on different orders, take turns
   -- here, so each counts the other.
@@ -112,8 +128,12 @@ begin
   insert into public.driver_assignments (order_id, driver_id, driver_name_snapshot)
   values (p_order_id, v_driver.user_id, v_driver.display_name)
   returning id into v_assignment_id;
-  update public.order_slices set handover_deadline = now() + interval '2 hours'
+  -- 2 hours for the first driver. A replacement gets what was left when it was paused.
+  update public.order_slices
+  set handover_deadline = coalesce(handover_deadline + (now() - handover_paused_at), now() + interval '2 hours'),
+      handover_paused_at = null
   where order_id = p_order_id and status = 'accepted';
+  update public.orders set replacement_deadline = null where id = p_order_id;
   insert into public.order_events (order_id, driver_id, event_type, actor_user_id)
   values (p_order_id, v_driver.user_id, 'driver_assigned', v_driver.user_id);
   insert into public.notifications (customer_id, order_id, event_type, message_snapshot, idempotency_key)
@@ -169,6 +189,7 @@ revoke execute on function
   public.current_total_cents(uuid),
   public.is_awaiting_driver(uuid),
   public.is_shop_member_of_order(uuid, uuid),
+  public.has_dropped_out(uuid, uuid),
   public.get_available_orders(),
   public.claim_delivery(uuid),
   public.expire_driver_search()

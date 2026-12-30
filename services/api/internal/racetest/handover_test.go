@@ -32,6 +32,20 @@ func newHandover(t *testing.T, pool *pgxpool.Pool) handover {
 	return h
 }
 
+// addSlice gives the order a second shop, with the same goods.
+func (h handover) addSlice(t *testing.T, pool *pgxpool.Pool) handover {
+	second := handover{order: h.order, driver: h.driver, shopUser: uuid.NewString(), slice: uuid.NewString(), item: uuid.NewString()}
+	script(t, pool, fmt.Sprintf(`insert into auth.users values ('%[1]s', '%[1]s');
+		insert into shops (id, name, pickup_address) values ('%[1]s', 'S2', 'x');
+		insert into shop_members (shop_id, user_id) values ('%[1]s', '%[1]s');
+		insert into products (id, shop_id, name, price_cents) values ('%[1]s', '%[1]s', 'P', 250);
+		insert into order_slices (id, order_id, shop_id, shop_name_snapshot, pickup_address_snapshot, response_deadline, status, handover_deadline)
+		values ('%[2]s', '%[3]s', '%[1]s', 'S2', 'x', now(), 'accepted', now() + interval '2 hours');
+		insert into order_items (id, slice_id, shop_id, product_id, product_name_snapshot, quantity, accepted_quantity, unit_price_cents)
+		values ('%[4]s', '%[2]s', '%[1]s', '%[1]s', 'P', 2, 2, 250)`, second.shopUser, second.slice, h.order, second.item))
+	return second
+}
+
 func (h handover) confirm(pool *pgxpool.Pool, user, function string, quantity int) func() error {
 	return func() error {
 		return call(pool, user, "select public."+function+"($1, $2)", h.slice,
@@ -80,15 +94,7 @@ func TestHandovers(t *testing.T) {
 	t.Run("the last two slices at once", func(t *testing.T) {
 		for range 15 {
 			h := newHandover(t, pool)
-			second := handover{order: h.order, driver: h.driver, shopUser: uuid.NewString(), slice: uuid.NewString(), item: uuid.NewString()}
-			script(t, pool, fmt.Sprintf(`insert into auth.users values ('%[1]s', '%[1]s');
-				insert into shops (id, name, pickup_address) values ('%[1]s', 'S2', 'x');
-				insert into shop_members (shop_id, user_id) values ('%[1]s', '%[1]s');
-				insert into products (id, shop_id, name, price_cents) values ('%[1]s', '%[1]s', 'P', 250);
-				insert into order_slices (id, order_id, shop_id, shop_name_snapshot, pickup_address_snapshot, response_deadline, status, handover_deadline)
-				values ('%[2]s', '%[3]s', '%[1]s', 'S2', 'x', now(), 'accepted', now() + interval '2 hours');
-				insert into order_items (id, slice_id, shop_id, product_id, product_name_snapshot, quantity, accepted_quantity, unit_price_cents)
-				values ('%[4]s', '%[2]s', '%[1]s', '%[1]s', 'P', 2, 2, 250)`, second.shopUser, second.slice, h.order, second.item))
+			second := h.addSlice(t, pool)
 			if n := together(t, "", "", h.confirm(pool, h.shopUser, "mark_shop_handover", 2), second.confirm(pool, second.shopUser, "mark_shop_handover", 2)); n != 2 {
 				t.Fatal("the shops could not confirm")
 			}
@@ -124,6 +130,34 @@ func TestHandovers(t *testing.T) {
 		}
 		for got := range seen {
 			if got != "out_for_delivery handed_over owed 500 events 1" && got != "cancelled not_handed_over owed 0 events 1" {
+				t.Errorf("mixed outcome: %s", got)
+			}
+		}
+		t.Log(seen)
+	})
+
+	// Either the goods were collected and are lost, or they never left the shop.
+	t.Run("the shop confirms while the driver drops out", func(t *testing.T) {
+		seen := map[string]int{}
+		for range 30 {
+			h := newHandover(t, pool)
+			h.addSlice(t, pool)
+			if err := h.confirm(pool, h.driver, "mark_driver_received", 2)(); err != nil {
+				t.Fatal(err)
+			}
+			together(t, "P0001", "this slice is not awaiting a handover",
+				h.confirm(pool, h.shopUser, "mark_shop_handover", 2),
+				func() error { return call(pool, h.driver, "select public.drop_out_delivery($1)", h.order) })
+			var got string
+			if err := pool.QueryRow(context.Background(), `select s.status || ' owed ' || coalesce(-sum(l.amount_cents) filter (where l.account = 'shop_payable'), 0)
+				|| ' loss ' || coalesce(sum(l.amount_cents) filter (where l.account = 'platform_loss'), 0)
+				from order_slices s left join ledger_entries l on l.slice_id = s.id where s.id = $1 group by s.id`, h.slice).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			seen[got]++
+		}
+		for got := range seen {
+			if got != "lost owed 500 loss 500" && got != "accepted owed 0 loss 0" {
 				t.Errorf("mixed outcome: %s", got)
 			}
 		}

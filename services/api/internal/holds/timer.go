@@ -56,6 +56,7 @@ func (t *Timer) pass(ctx context.Context) {
 			t.expire(ctx, "expire_confirmations")
 			t.expire(ctx, "expire_driver_search")
 			t.expire(ctx, "expire_handovers")
+			t.expire(ctx, "expire_replacement_search")
 		}
 		piIDs, err := t.paymentIntents(ctx, source)
 		if err != nil {
