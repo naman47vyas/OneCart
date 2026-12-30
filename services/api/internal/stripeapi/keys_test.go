@@ -25,6 +25,19 @@ func checkKeys(t *testing.T, build func(uuid.UUID, int) string, tests []keyTest)
 	}
 }
 
+// No attempt number: it is always 1.
+func TestCreateKey(t *testing.T) {
+	tests := []struct{ id, want string }{
+		{"3f2504e0-4f89-41d3-9a0c-0305e82c3301", "order-3f2504e0-4f89-41d3-9a0c-0305e82c3301-create-1"},
+		{"A1B2C3D4-0000-4000-8000-00000000000F", "order-a1b2c3d4-0000-4000-8000-00000000000f-create-1"},
+	}
+	for _, tt := range tests {
+		if got := CreateKey(uuid.MustParse(tt.id)); got != tt.want {
+			t.Errorf("got %s, want %s", got, tt.want)
+		}
+	}
+}
+
 func TestAuthorizeKey(t *testing.T) {
 	checkKeys(t, AuthorizeKey, []keyTest{
 		{"3f2504e0-4f89-41d3-9a0c-0305e82c3301", 1, "order-3f2504e0-4f89-41d3-9a0c-0305e82c3301-authorize-1"},

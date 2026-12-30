@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/naman47vyas/OneCart/services/api/internal/auth"
 	"github.com/naman47vyas/OneCart/services/api/internal/config"
 	"github.com/naman47vyas/OneCart/services/api/internal/db"
 	"github.com/naman47vyas/OneCart/services/api/internal/httpapi"
@@ -46,8 +47,13 @@ func run() error {
 	}
 	defer pool.Close()
 
+	// Start even if this fails: webhooks do not need it, and it is tried again
+	// when a token arrives.
+	verifier := auth.New(cfg.SupabaseURL)
+	verifier.Refresh(ctx)
+
 	srv := &http.Server{
-		Handler:           httpapi.NewServer(pool, stripeapi.New(cfg.StripeSecretKey), cfg.StripeWebhookSecret).Routes(),
+		Handler:           httpapi.NewServer(pool, verifier, stripeapi.New(cfg.StripeSecretKey), cfg.StripeWebhookSecret).Routes(),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 

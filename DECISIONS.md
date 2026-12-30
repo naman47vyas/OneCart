@@ -104,6 +104,8 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 
 ### Other decisions: 
 
+- Customers are charged in USD.
+
 - RLS is the security boundary, not API checks: assume a valid JWT and known table names, since only RLS lives inside the database.
 
 - Put WITH CHECK on every UPDATE policy so a user can't reassign user_id or shop_id.

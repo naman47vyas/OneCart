@@ -135,13 +135,9 @@ func applyEvent(ctx context.Context, tx pgx.Tx, event stripeapi.Event, state pay
 		if state.status != stripeapi.StatusRequiresCapture {
 			return false, nil
 		}
-		var captureBefore *time.Time
-		if !state.captureBefore.IsZero() {
-			captureBefore = &state.captureBefore
-		}
 		var result string
 		err := tx.QueryRow(ctx, "select public.record_authorization_succeeded($1, $2, $3)",
-			event.ObjectID, state.capturableCents, captureBefore).Scan(&result)
+			event.ObjectID, state.capturableCents, timeOrNil(state.captureBefore)).Scan(&result)
 		if err != nil {
 			return false, fmt.Errorf("record hold: %w", err)
 		}

@@ -82,6 +82,45 @@ func (c *Client) CapturePaymentIntent(ctx context.Context, piID string, amountCe
 	return string(pi.Status), nil
 }
 
+// Decline reports whether the bank said no, with Stripe's code and its message for
+// the customer.
+func Decline(err error) (code, message string, ok bool) {
+	var se *stripe.Error
+	if !errors.As(err, &se) || se.Type != stripe.ErrorTypeCard {
+		return "", "", false
+	}
+	return string(se.Code), se.Msg, true
+}
+
+// Refused reports whether Stripe rejected the request itself, for example because
+// the payment method does not exist. No bank was asked.
+func Refused(err error) (code string, ok bool) {
+	var se *stripe.Error
+	if !errors.As(err, &se) || se.Type != stripe.ErrorTypeInvalidRequest ||
+		(se.HTTPStatusCode != http.StatusBadRequest && se.HTTPStatusCode != http.StatusNotFound) ||
+		se.Code == stripe.ErrorCodePaymentIntentUnexpectedState {
+		return "", false
+	}
+	if se.Code != "" {
+		return string(se.Code), true
+	}
+	return string(se.Type), true
+}
+
+// IsKeyReused reports whether the key was already used with other parameters.
+func IsKeyReused(err error) bool {
+	var se *stripe.Error
+	return errors.As(err, &se) && se.Type == stripe.ErrorTypeIdempotency && se.HTTPStatusCode == http.StatusBadRequest
+}
+
+// IsConflict reports whether another request got there first: the same key is
+// still running, or the PaymentIntent has moved on.
+func IsConflict(err error) bool {
+	var se *stripe.Error
+	return errors.As(err, &se) &&
+		(se.HTTPStatusCode == http.StatusConflict || se.Code == stripe.ErrorCodePaymentIntentUnexpectedState || IsKeyReused(err))
+}
+
 // AnsweredWithError reports whether Stripe itself answered with an error, and its
 // code. Stripe saves that answer and replays it for the same key, server errors
 // included. False means no answer, or that the first request with this key is

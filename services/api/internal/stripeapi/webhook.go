@@ -19,7 +19,9 @@ const (
 // PaymentIntent statuses the service checks for.
 const (
 	StatusRequiresPaymentMethod = "requires_payment_method"
+	StatusRequiresAction        = "requires_action"
 	StatusRequiresCapture       = "requires_capture"
+	StatusCanceled              = "canceled"
 )
 
 // Event is the part of a Stripe webhook this service uses.

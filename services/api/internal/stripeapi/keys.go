@@ -9,6 +9,7 @@ import (
 
 // Idempotency keys, one format per action. N is the attempt number, from 1:
 //
+//	order-<order id>-create-1
 //	order-<order id>-authorize-<N>
 //	order-<order id>-capture-<N>
 //	order-<order id>-cancel-<N>
@@ -19,6 +20,12 @@ import (
 //
 // SQL writes the same keys into payment_attempts and refund_attempts, so a
 // format can only change in both places together.
+
+// CreateKey is fixed: an order gets one PaymentIntent, for good. It is not an
+// attempt, so nothing is written to payment_attempts for it.
+func CreateKey(orderID uuid.UUID) string {
+	return fmt.Sprintf("order-%s-create-1", orderID)
+}
 
 // AuthorizeKey must match the key built by start_authorization in SQL.
 func AuthorizeKey(orderID uuid.UUID, attempt int) string {

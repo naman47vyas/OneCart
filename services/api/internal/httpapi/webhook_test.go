@@ -48,6 +48,18 @@ type fakeStripe struct {
 	retrieveErr error
 	cancelErr   error
 	cancelKeys  []string
+	calls       []string // creates and confirms, in order
+	confirm     func(pm, key string) (status, secret string, err error)
+}
+
+func (f *fakeStripe) CreatePaymentIntent(_ context.Context, cents int64, currency string, _ uuid.UUID, key string) (string, error) {
+	f.calls = append(f.calls, fmt.Sprintf("create %d %s %s", cents, currency, key))
+	return "pi_new", nil
+}
+
+func (f *fakeStripe) ConfirmPaymentIntent(_ context.Context, piID, pm, key string) (string, string, error) {
+	f.calls = append(f.calls, fmt.Sprintf("confirm %s %s %s", piID, pm, key))
+	return f.confirm(pm, key)
 }
 
 func (f *fakeStripe) RetrievePaymentIntent(context.Context, string) (string, int64, time.Time, error) {
@@ -72,6 +84,7 @@ type fixture struct {
 	stripe  *fakeStripe
 	server  *Server
 	orderID string
+	userID  string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -95,6 +108,7 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{t: t, db: db, stripe: stripe, server: &Server{db: db, stripe: stripe, webhookSecret: testSecret}}
 
 	user, shop, product := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	f.userID = user
 	f.exec("insert into auth.users (id, email) values ($1, $2)", user, user+"@test.local")
 	f.exec("insert into customers (user_id, display_name) values ($1, 'A')", user)
 	f.exec("insert into shops (id, name, pickup_address) values ($1, 'S', 'x')", shop)

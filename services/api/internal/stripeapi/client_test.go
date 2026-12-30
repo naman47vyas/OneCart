@@ -222,6 +222,13 @@ func TestLive(t *testing.T) {
 		if s, n, before, err := c.RetrievePaymentIntent(ctx, pi); err != nil || s != "requires_action" || n != 0 || !before.IsZero() {
 			t.Fatalf("retrieve: %s, %d, %v, %v", s, n, before, err)
 		}
+		// The same card and key again is a replay. Another card is refused.
+		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_threeDSecure2Required", AuthorizeKey(id, 1)); err != nil || s != "requires_action" {
+			t.Fatalf("replay: %s, %v", s, err)
+		}
+		if _, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 1)); !IsKeyReused(err) {
+			t.Fatalf("another card with the same key: %v", err)
+		}
 		// The customer leaves the challenge unfinished and switches cards.
 		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 2)); err != nil || s != "requires_capture" {
 			t.Fatalf("switch card: %s, %v", s, err)
@@ -235,11 +242,15 @@ func TestLive(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _, err = c.ConfirmPaymentIntent(ctx, pi, "pm_card_chargeDeclined", AuthorizeKey(id, 1))
-		var se *stripe.Error
-		if !errors.As(err, &se) || se.Type != stripe.ErrorTypeCard {
+		if _, _, ok := Decline(err); !ok {
 			t.Fatalf("want a decline, got %v", err)
 		}
-		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 2)); err != nil || s != "requires_capture" {
+		if _, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_does_not_exist", AuthorizeKey(id, 2)); err == nil {
+			t.Fatal("a made-up payment method was accepted")
+		} else if _, ok := Refused(err); !ok {
+			t.Fatalf("made-up payment method: %v", err)
+		}
+		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 3)); err != nil || s != "requires_capture" {
 			t.Fatalf("second card: %s, %v", s, err)
 		}
 	})

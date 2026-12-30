@@ -3,6 +3,9 @@ module github.com/naman47vyas/OneCart/services/api
 go 1.26.12
 
 require (
+	github.com/MicahParks/jwkset v0.11.4
+	github.com/MicahParks/keyfunc/v3 v3.9.2
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/stripe/stripe-go/v87 v87.3.0
@@ -15,4 +18,5 @@ require (
 	github.com/shopspring/decimal v1.5.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
+	golang.org/x/time v0.15.0 // indirect
 )
