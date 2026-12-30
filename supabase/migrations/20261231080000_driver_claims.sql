@@ -39,6 +39,19 @@ as $$
                       where a.order_id = o.id and a.status = 'active'));
 $$;
 
+-- A driver may not collect from their own shop: they would confirm both sides of the
+-- handover. The handover checks it again.
+create function public.is_shop_member_of_order(p_order_id uuid, p_user_id uuid) returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (select 1 from public.order_slices s
+                 join public.shop_members m on m.shop_id = s.shop_id
+                 where s.order_id = p_order_id and m.user_id = p_user_id);
+$$;
+
 -- Orders on offer, for drivers only. The customer's address comes after the claim,
 -- from get_my_deliveries.
 create function public.get_available_orders()
@@ -56,6 +69,7 @@ as $$
   where o.status = 'open' and o.driver_deadline > now()
     and public.is_awaiting_driver(o.id)
     and exists (select 1 from public.drivers d where d.user_id = (select auth.uid()))
+    and not public.is_shop_member_of_order(o.id, (select auth.uid()))
   group by o.id
   order by o.driver_deadline, o.id;
 $$;
@@ -81,6 +95,10 @@ begin
   perform 1 from public.orders o where o.id = p_order_id for update;
   if not public.is_awaiting_driver(p_order_id) then
     raise exception 'this delivery is no longer available' using errcode = 'PT409';
+  end if;
+
+  if public.is_shop_member_of_order(p_order_id, v_driver.user_id) then
+    raise exception 'you belong to a shop in this order' using errcode = '42501';
   end if;
 
   -- Always after the order. Two claims by one driver, on different orders, take turns
@@ -150,6 +168,7 @@ $$;
 revoke execute on function
   public.current_total_cents(uuid),
   public.is_awaiting_driver(uuid),
+  public.is_shop_member_of_order(uuid, uuid),
   public.get_available_orders(),
   public.claim_delivery(uuid),
   public.expire_driver_search()

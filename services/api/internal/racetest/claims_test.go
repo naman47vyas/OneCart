@@ -120,25 +120,29 @@ func newOffers(t *testing.T, pool *pgxpool.Pool, n int) []string {
 	return ids
 }
 
-// claim is one request by a logged-in driver, in its own transaction.
 func claim(pool *pgxpool.Pool, driver, order string) error {
+	return call(pool, driver, "select public.claim_delivery($1)", order)
+}
+
+// call is one request by a logged-in user, in its own transaction.
+func call(pool *pgxpool.Pool, user, sql string, args ...any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "select set_config('request.jwt.claims', $1, true)", fmt.Sprintf(`{"sub":%q}`, driver)); err != nil {
+		if _, err := tx.Exec(ctx, "select set_config('request.jwt.claims', $1, true)", fmt.Sprintf(`{"sub":%q}`, user)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, "set local role authenticated"); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "select public.claim_delivery($1)", order)
+		_, err := tx.Exec(ctx, sql, args...)
 		return err
 	})
 }
 
 // together starts all calls at the same moment and counts the successes. Every
-// other call must have been refused with want.
-func together(t *testing.T, want string, calls ...func() error) (succeeded int) {
+// other call must have been refused with this code and message.
+func together(t *testing.T, code, message string, calls ...func() error) (succeeded int) {
 	t.Helper()
 	start := make(chan struct{})
 	errs := make([]error, len(calls))
@@ -153,7 +157,7 @@ func together(t *testing.T, want string, calls ...func() error) (succeeded int) 
 		switch {
 		case err == nil:
 			succeeded++
-		case !errors.As(err, &pgErr) || pgErr.Code != "PT409" || pgErr.Message != want:
+		case !errors.As(err, &pgErr) || pgErr.Code != code || pgErr.Message != message:
 			t.Errorf("unexpected error: %v", err)
 		}
 	}
@@ -170,7 +174,7 @@ func TestClaims(t *testing.T) {
 			for _, order := range newOffers(t, pool, 4) {
 				calls = append(calls, func() error { return claim(pool, driver, order) })
 			}
-			if n := together(t, "you already have 3 active deliveries", calls...); n != 3 {
+			if n := together(t, "PT409", "you already have 3 active deliveries", calls...); n != 3 {
 				t.Fatalf("%d claims succeeded, want 3", n)
 			}
 			var active int
@@ -188,7 +192,7 @@ func TestClaims(t *testing.T) {
 				driver := newDriver(t, pool)
 				calls = append(calls, func() error { return claim(pool, driver, order) })
 			}
-			if n := together(t, "this delivery is no longer available", calls...); n != 1 {
+			if n := together(t, "PT409", "this delivery is no longer available", calls...); n != 1 {
 				t.Fatalf("%d claims succeeded, want 1", n)
 			}
 		}

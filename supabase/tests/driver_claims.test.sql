@@ -163,7 +163,7 @@ select matches(pg_temp.swapped('swap no', false), 'charged the \$3\.$', 'a decli
 select ok(has_function_privilege('service_role', 'public.expire_driver_search()', 'EXECUTE')
   and not has_function_privilege('authenticated', 'public.expire_driver_search()', 'EXECUTE')
   and not bool_or(has_function_privilege(r, f, 'EXECUTE')), 'the job is for the backend, the helpers for nobody')
-from unnest(array['authenticated', 'service_role']) r, unnest(array['public.current_total_cents(uuid)', 'public.is_awaiting_driver(uuid)']) f;
+from unnest(array['authenticated', 'service_role']) r, unnest(array['public.current_total_cents(uuid)', 'public.is_awaiting_driver(uuid)', 'public.is_shop_member_of_order(uuid, uuid)']) f;
 
 select * from finish();
 rollback;
