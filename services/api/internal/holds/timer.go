@@ -17,7 +17,8 @@ type database interface {
 }
 
 // Timer cancels unpaid orders at their deadline, times out shops and customers that
-// did not respond, and releases holds that are still waiting to be released.
+// did not respond, cancels orders no driver claimed, and releases holds that are
+// still waiting to be released.
 type Timer struct {
 	db       database
 	stripe   stripeClient
@@ -53,6 +54,7 @@ func (t *Timer) pass(ctx context.Context) {
 			// here, and its hold is then released in the same pass.
 			t.expire(ctx, "expire_slice_responses")
 			t.expire(ctx, "expire_confirmations")
+			t.expire(ctx, "expire_driver_search")
 		}
 		piIDs, err := t.paymentIntents(ctx, source)
 		if err != nil {

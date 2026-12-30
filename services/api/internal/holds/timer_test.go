@@ -64,6 +64,7 @@ func newFixture(t *testing.T) *fixture {
 	f.exec("update orders set payment_deadline = now() + interval '1 day' where status = 'awaiting_payment'")
 	f.exec("update order_slices set response_deadline = now() + interval '1 day' where status = 'pending'")
 	f.exec("update customer_confirmations set response_deadline = now() + interval '1 day' where status = 'pending'")
+	f.exec("update orders set driver_deadline = now() + interval '1 day' where status = 'open' and driver_deadline is not null")
 	f.exec("insert into auth.users (id, email) values ($1, $2)", f.user, f.user+"@test.local")
 	f.exec("insert into customers (user_id, display_name) values ($1, 'A')", f.user)
 	return f
@@ -165,6 +166,17 @@ func TestSilentCustomerCancelsAndReleasesInOnePass(t *testing.T) {
 	f.timer.pass(context.Background())
 	f.wantCalls("pi_silent cancel-1")
 	f.wantPayment("pi_silent", "canceled")
+}
+
+func TestUnclaimedOrderIsCancelledAndReleasedInOnePass(t *testing.T) {
+	f := newFixture(t)
+	f.order("open", "pi_unclaimed", "1 minute")
+	f.exec(`update orders set driver_deadline = now() where id =
+		(select order_id from payments where stripe_payment_intent_id = 'pi_unclaimed')`)
+
+	f.timer.pass(context.Background())
+	f.wantCalls("pi_unclaimed cancel-1")
+	f.wantPayment("pi_unclaimed", "canceled")
 }
 
 func TestFailedCancelIsRetriedNextPass(t *testing.T) {
