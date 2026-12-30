@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(28);
+select plan(37);
 
 -- a, b: customers. c: member of the shop.
 insert into auth.users (id, email)
@@ -16,13 +16,14 @@ insert into shop_members (shop_id, user_id) values
 insert into products (id, shop_id, name, price_cents) values
   ('20000000-0000-0000-0000-000000000001', '10000000-0000-0000-0000-000000000001', 'P1', 500);
 
--- Order 1 gets paid, order 2 is never paid, order 3 is paid just too late.
+-- Order 1 gets paid, order 2 is never paid, order 3 is paid just after
+-- the job cancelled it, order 4 after its deadline but before the job ran.
 create temp table t (name text primary key, id uuid) on commit drop;
 grant all on t to authenticated, service_role;
 set local role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', true);
 insert into t select 'o' || n, place_order('k' || n, 'home', 1, 1,
-  '[{"product_id":"20000000-0000-0000-0000-000000000001","quantity":2}]') from generate_series(1, 3) n;
+  '[{"product_id":"20000000-0000-0000-0000-000000000001","quantity":2}]') from generate_series(1, 4) n;
 
 -- The backend's role from here
 set local role service_role;
@@ -79,8 +80,12 @@ select is((select count(*)::int from expire_unpaid_orders()), 0, 'nothing expire
 update orders set payment_deadline = now();
 select throws_ok($$select start_authorization((select id from t where name = 'o2'), '00000000-0000-0000-0000-00000000000a')$$,
   'P0001', 'this order is not awaiting payment', 'no new attempt after the deadline');
+select is(record_authorization_succeeded('pi_o4', 1000, now() + interval '7 days'), 'cancel_hold', 'a hold after the deadline must be released, job or no job');
+select is(record_authorization_succeeded('pi_o4', 1000, now() + interval '7 days'), 'cancel_hold', 'the webhook repeating it gets the same answer');
+select results_eq($$select o.status, s.response_deadline from orders o join order_slices s on s.order_id = o.id join t on t.id = o.id where t.name = 'o4'$$,
+  $$values ('awaiting_payment', null::timestamptz)$$, 'it does not open the order');
 select results_eq('select stripe_payment_intent_id from expire_unpaid_orders() order by 1',
-  array['pi_o2', 'pi_o3'], 'unpaid orders expire, the paid one does not');
+  array['pi_o2', 'pi_o3', 'pi_o4'], 'unpaid orders expire, the paid one does not');
 select is((select count(*)::int from expire_unpaid_orders()), 0, 'running the job again does nothing');
 select results_eq($$select o.status, s.status from orders o join order_slices s on s.order_id = o.id join t on t.id = o.id where t.name = 'o2'$$,
   $$values ('cancelled', 'cancelled')$$, 'the order and its slice are cancelled');
@@ -93,6 +98,15 @@ select is(record_authorization_succeeded('pi_o3', 1000, now() + interval '7 days
 select is(record_authorization_succeeded('pi_o3', 1000, now() + interval '7 days'), 'cancel_hold', 'and asking again says the same until it is');
 select results_eq($$select o.status, s.response_deadline from orders o join order_slices s on s.order_id = o.id join t on t.id = o.id where t.name = 'o3'$$,
   $$values ('cancelled', null::timestamptz)$$, 'the late hold does not reopen the order or show it to the shop');
+
+-- Cancelled at Stripe
+select ok(record_payment_canceled('pi_o3'), 'the cancellation is recorded');
+select ok(not record_payment_canceled('pi_o3'), 'recording it again changes nothing');
+select is((select status from payments where stripe_payment_intent_id = 'pi_o3'), 'canceled', 'the payment is canceled');
+select is(record_authorization_succeeded('pi_o3', 1000, now() + interval '7 days'), 'already_recorded', 'a released hold is not asked for again');
+select throws_ok($$select record_payment_canceled('pi_nope')$$, 'P0001', 'unknown PaymentIntent', 'an unknown PaymentIntent is refused');
+update payments set status = 'succeeded', captured_cents = 1000 where stripe_payment_intent_id = 'pi_o1';
+select throws_ok($$select record_payment_canceled('pi_o1')$$, 'P0001', 'a captured payment cannot be canceled', 'captured money cannot be marked canceled');
 
 select * from finish();
 rollback;

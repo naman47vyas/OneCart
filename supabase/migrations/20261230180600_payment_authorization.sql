@@ -91,7 +91,8 @@ $$;
 -- the webhook. Returns:
 --   opened            the order is now visible to its shops
 --   already_recorded  nothing to do
---   cancel_hold       the order was cancelled first; release the hold at Stripe
+--   cancel_hold       the order was cancelled or its payment deadline has passed;
+--                     release the hold at Stripe
 create function public.record_authorization_succeeded(
   p_stripe_payment_intent_id text,
   p_authorized_cents         integer,
@@ -120,7 +121,9 @@ begin
     return 'already_recorded';
   end if;
   if v_payment.authorized_cents > 0 then
-    return case when v_order.status = 'cancelled' then 'cancel_hold' else 'already_recorded' end;
+    -- Still awaiting_payment with a hold means it arrived after the deadline.
+    return case when v_order.status in ('cancelled', 'awaiting_payment')
+                then 'cancel_hold' else 'already_recorded' end;
   end if;
   if p_authorized_cents is distinct from public.order_total_cents(v_order.id) then
     raise exception 'authorized amount does not match the order total';
@@ -141,7 +144,9 @@ begin
 
   insert into public.order_events (order_id, event_type) values (v_order.id, 'payment_authorized');
 
-  if v_order.status = 'cancelled' then
+  -- Past the deadline the order never opens, even if the timeout job has not
+  -- cancelled it yet.
+  if v_order.status = 'cancelled' or v_order.payment_deadline <= now() then
     return 'cancel_hold';
   end if;
 
@@ -197,6 +202,42 @@ begin
 end;
 $$;
 
+-- The PaymentIntent is cancelled and any hold is released. Called after our own
+-- cancel call and from the webhook. Returns false if already recorded.
+create function public.record_payment_canceled(p_stripe_payment_intent_id text)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_payment public.payments;
+begin
+  -- Same lock order as the other payment functions: order, then payment.
+  perform 1
+  from public.orders o
+  join public.payments p on p.order_id = o.id
+  where p.stripe_payment_intent_id = p_stripe_payment_intent_id
+  for update of o;
+  if not found then
+    raise exception 'unknown PaymentIntent';
+  end if;
+  select * into strict v_payment from public.payments p
+  where p.stripe_payment_intent_id = p_stripe_payment_intent_id
+  for update;
+
+  if v_payment.status = 'canceled' then
+    return false;
+  end if;
+  if v_payment.captured_cents > 0 then
+    raise exception 'a captured payment cannot be canceled';
+  end if;
+
+  update public.payments set status = 'canceled' where id = v_payment.id;
+  return true;
+end;
+$$;
+
 -- Timeout job. Cancels every order still unpaid at its deadline and returns the
 -- PaymentIntents to cancel at Stripe.
 create function public.expire_unpaid_orders()
@@ -235,6 +276,7 @@ revoke execute on function
   public.save_payment_intent(uuid, text),
   public.record_authorization_succeeded(text, integer, timestamptz),
   public.record_authorization_failed(text, text, text),
+  public.record_payment_canceled(text),
   public.expire_unpaid_orders()
 from public, anon, authenticated;
 
@@ -243,5 +285,6 @@ grant execute on function
   public.save_payment_intent(uuid, text),
   public.record_authorization_succeeded(text, integer, timestamptz),
   public.record_authorization_failed(text, text, text),
+  public.record_payment_canceled(text),
   public.expire_unpaid_orders()
 to service_role;
