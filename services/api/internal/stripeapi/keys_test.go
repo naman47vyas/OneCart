@@ -44,6 +44,15 @@ func TestCaptureKey(t *testing.T) {
 	})
 }
 
+func TestCancelKey(t *testing.T) {
+	checkKeys(t, CancelKey, []keyTest{
+		{"3f2504e0-4f89-41d3-9a0c-0305e82c3301", 1, "order-3f2504e0-4f89-41d3-9a0c-0305e82c3301-cancel-1"},
+		{"3f2504e0-4f89-41d3-9a0c-0305e82c3301", 2, "order-3f2504e0-4f89-41d3-9a0c-0305e82c3301-cancel-2"},
+		{"3f2504e0-4f89-41d3-9a0c-0305e82c3301", 10, "order-3f2504e0-4f89-41d3-9a0c-0305e82c3301-cancel-10"},
+		{"A1B2C3D4-0000-4000-8000-00000000000F", 1, "order-a1b2c3d4-0000-4000-8000-00000000000f-cancel-1"},
+	})
+}
+
 func TestRefundKey(t *testing.T) {
 	checkKeys(t, RefundKey, []keyTest{
 		{"3f2504e0-4f89-41d3-9a0c-0305e82c3301", 1, "refund-3f2504e0-4f89-41d3-9a0c-0305e82c3301-attempt-1"},

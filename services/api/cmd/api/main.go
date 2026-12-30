@@ -14,6 +14,7 @@ import (
 	"github.com/naman47vyas/OneCart/services/api/internal/config"
 	"github.com/naman47vyas/OneCart/services/api/internal/db"
 	"github.com/naman47vyas/OneCart/services/api/internal/httpapi"
+	"github.com/naman47vyas/OneCart/services/api/internal/stripeapi"
 )
 
 const (
@@ -46,7 +47,7 @@ func run() error {
 	defer pool.Close()
 
 	srv := &http.Server{
-		Handler:           httpapi.NewServer(pool).Routes(),
+		Handler:           httpapi.NewServer(pool, stripeapi.New(cfg.StripeSecretKey), cfg.StripeWebhookSecret).Routes(),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 

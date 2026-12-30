@@ -7,22 +7,40 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const healthTimeout = 2 * time.Second
 
-type Server struct {
-	pool *pgxpool.Pool
+// database is the part of the pool the handlers use. Tests pass a transaction
+// that is rolled back at the end.
+type database interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func NewServer(pool *pgxpool.Pool) *Server {
-	return &Server{pool: pool}
+// stripeClient is the part of stripeapi.Client the handlers use.
+type stripeClient interface {
+	RetrievePaymentIntent(ctx context.Context, piID string) (status string, amountCapturableCents int64, captureBefore time.Time, err error)
+	CancelPaymentIntent(ctx context.Context, piID, idempotencyKey string) error
+}
+
+type Server struct {
+	pool          *pgxpool.Pool // for /healthz
+	db            database
+	stripe        stripeClient
+	webhookSecret string
+}
+
+func NewServer(pool *pgxpool.Pool, stripe stripeClient, webhookSecret string) *Server {
+	return &Server{pool: pool, db: pool, stripe: stripe, webhookSecret: webhookSecret}
 }
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /webhooks/stripe", s.handleStripeWebhook)
 	return mux
 }
 

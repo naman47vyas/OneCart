@@ -2,7 +2,9 @@ package stripeapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -78,6 +80,24 @@ func (c *Client) CapturePaymentIntent(ctx context.Context, piID string, amountCe
 		return "", fmt.Errorf("capture PaymentIntent %s: %w", piID, err)
 	}
 	return string(pi.Status), nil
+}
+
+// AnsweredWithError reports whether Stripe itself answered with an error, and its
+// code. Stripe saves that answer and replays it for the same key, server errors
+// included. False means no answer, or that the first request with this key is
+// still running, so the key has to be kept.
+//
+// Use it only where a repeat under a new key is harmless, such as a cancel. After
+// a server error on a capture or refund, a new key could move the money twice.
+func AnsweredWithError(err error) (code string, answered bool) {
+	var se *stripe.Error
+	if !errors.As(err, &se) || se.HTTPStatusCode == http.StatusConflict {
+		return "", false
+	}
+	if se.Code != "" {
+		return string(se.Code), true
+	}
+	return string(se.Type), true
 }
 
 // CancelPaymentIntent releases the hold, if there is one.

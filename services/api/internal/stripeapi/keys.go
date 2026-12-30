@@ -11,6 +11,7 @@ import (
 //
 //	order-<order id>-authorize-<N>
 //	order-<order id>-capture-<N>
+//	order-<order id>-cancel-<N>
 //	refund-<refund id>-attempt-<N>
 //
 // An unknown outcome is retried with the same N. Only a definite failure moves
@@ -26,6 +27,10 @@ func AuthorizeKey(orderID uuid.UUID, attempt int) string {
 
 func CaptureKey(orderID uuid.UUID, attempt int) string {
 	return fmt.Sprintf("order-%s-capture-%d", orderID, attempt)
+}
+
+func CancelKey(orderID uuid.UUID, attempt int) string {
+	return fmt.Sprintf("order-%s-cancel-%d", orderID, attempt)
 }
 
 // RefundKey uses the refund's ID, not the order's: one order can have several

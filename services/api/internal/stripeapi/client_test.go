@@ -133,6 +133,32 @@ func TestDeclineIsReadable(t *testing.T) {
 	}
 }
 
+func TestAnsweredWithError(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		code     string
+		answered bool
+	}{
+		{"refused", 400, `{"error":{"type":"invalid_request_error","code":"payment_intent_unexpected_state"}}`, "payment_intent_unexpected_state", true},
+		{"server error", 500, `{"error":{"type":"api_error"}}`, "api_error", true},
+		{"same key still running", 409, `{"error":{"type":"idempotency_error","code":"idempotency_key_in_use"}}`, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := fakeStripe(t, tt.status, tt.body)
+			code, answered := AnsweredWithError(c.CancelPaymentIntent(context.Background(), "pi_1", "k"))
+			if code != tt.code || answered != tt.answered {
+				t.Errorf("got %q, %t, want %q, %t", code, answered, tt.code, tt.answered)
+			}
+		})
+	}
+	if _, answered := AnsweredWithError(context.DeadlineExceeded); answered {
+		t.Error("a timeout is not an answer")
+	}
+}
+
 // Runs against Stripe itself, in test mode, only when a test key is set.
 func TestLive(t *testing.T) {
 	key := os.Getenv("STRIPE_SECRET_KEY")

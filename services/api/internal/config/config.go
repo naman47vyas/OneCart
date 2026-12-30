@@ -11,10 +11,8 @@ import (
 const defaultPort = 8080
 
 type Config struct {
-	DatabaseURL string
-	Port        int
-
-	// Not used yet, so Load does not require them.
+	DatabaseURL         string
+	Port                int
 	StripeSecretKey     string
 	StripeWebhookSecret string
 }
@@ -29,6 +27,12 @@ func Load() (Config, error) {
 
 	if cfg.DatabaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
+	}
+	if cfg.StripeSecretKey == "" {
+		return Config{}, errors.New("STRIPE_SECRET_KEY is required")
+	}
+	if cfg.StripeWebhookSecret == "" {
+		return Config{}, errors.New("STRIPE_WEBHOOK_SECRET is required")
 	}
 
 	if raw := os.Getenv("PORT"); raw != "" {
