@@ -113,12 +113,19 @@ func IsKeyReused(err error) bool {
 	return errors.As(err, &se) && se.Type == stripe.ErrorTypeIdempotency && se.HTTPStatusCode == http.StatusBadRequest
 }
 
+// IsUnexpectedState reports whether the PaymentIntent is in a status that does not
+// allow the call, for example cancelling one that is already canceled.
+func IsUnexpectedState(err error) bool {
+	var se *stripe.Error
+	return errors.As(err, &se) && se.Code == stripe.ErrorCodePaymentIntentUnexpectedState
+}
+
 // IsConflict reports whether another request got there first: the same key is
 // still running, or the PaymentIntent has moved on.
 func IsConflict(err error) bool {
 	var se *stripe.Error
 	return errors.As(err, &se) &&
-		(se.HTTPStatusCode == http.StatusConflict || se.Code == stripe.ErrorCodePaymentIntentUnexpectedState || IsKeyReused(err))
+		(se.HTTPStatusCode == http.StatusConflict || IsUnexpectedState(err) || IsKeyReused(err))
 }
 
 // AnsweredWithError reports whether Stripe itself answered with an error, and its

@@ -7,9 +7,13 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
-const defaultPort = 8080
+const (
+	defaultPort          = 8080
+	defaultTimerInterval = time.Minute
+)
 
 type Config struct {
 	DatabaseURL         string
@@ -17,6 +21,7 @@ type Config struct {
 	SupabaseURL         string // no trailing slash, exactly as in the tokens' iss
 	StripeSecretKey     string
 	StripeWebhookSecret string
+	TimerInterval       time.Duration
 }
 
 func Load() (Config, error) {
@@ -26,6 +31,7 @@ func Load() (Config, error) {
 		SupabaseURL:         strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
 		StripeSecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
 		StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
+		TimerInterval:       defaultTimerInterval,
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -47,6 +53,14 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("PORT must be a number from 1 to 65535, got %q", raw)
 		}
 		cfg.Port = port
+	}
+
+	if raw := os.Getenv("TIMER_INTERVAL"); raw != "" {
+		interval, err := time.ParseDuration(raw)
+		if err != nil || interval < time.Second {
+			return Config{}, fmt.Errorf("TIMER_INTERVAL must be a duration of at least 1s, such as 60s, got %q", raw)
+		}
+		cfg.TimerInterval = interval
 	}
 
 	return cfg, nil

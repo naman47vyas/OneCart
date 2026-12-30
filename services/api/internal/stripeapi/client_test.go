@@ -204,6 +204,10 @@ func TestLive(t *testing.T) {
 		if err := c.CancelPaymentIntent(ctx, pi, "test-cancel-"+id.String()); err != nil {
 			t.Fatal(err)
 		}
+		// What the release sweep sees when a cancel was never recorded.
+		if err := c.CancelPaymentIntent(ctx, pi, "test-cancel-again-"+id.String()); !IsUnexpectedState(err) {
+			t.Fatalf("cancelling twice: %v", err)
+		}
 		if s, n, _, err := c.RetrievePaymentIntent(ctx, pi); err != nil || s != "canceled" || n != 0 {
 			t.Fatalf("retrieve: %s, %d, %v", s, n, err)
 		}

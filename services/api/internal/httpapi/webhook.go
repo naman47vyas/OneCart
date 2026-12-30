@@ -12,13 +12,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/naman47vyas/OneCart/services/api/internal/holds"
 	"github.com/naman47vyas/OneCart/services/api/internal/stripeapi"
 )
 
 const (
 	maxWebhookBody = 1 << 20
 	webhookTimeout = 15 * time.Second
-	cancelTimeout  = 15 * time.Second
 )
 
 // paymentState is what Stripe says about a PaymentIntent right now. An event can
@@ -184,34 +184,9 @@ func isPermanent(err error) bool {
 }
 
 // releaseHold cancels a hold that came too late. If it fails the event is already
-// stored, so Stripe's retry would be skipped: the release sweep has to catch it.
-// The key comes from SQL, which records every attempt, so the sweep reuses it
-// after no answer and gets a new one after a failure.
+// stored, so Stripe's retry would be skipped: the timer's sweep has to catch it.
 func (s *Server) releaseHold(ctx context.Context, event stripeapi.Event) {
-	// Finish even if Stripe hangs up on the webhook request.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
-	defer cancel()
-
-	err := func() error {
-		var key *string
-		if err := s.db.QueryRow(ctx, "select public.start_cancellation($1)", event.ObjectID).Scan(&key); err != nil {
-			return fmt.Errorf("start cancellation: %w", err)
-		}
-		if key == nil {
-			return nil // already canceled
-		}
-		if err := s.stripe.CancelPaymentIntent(ctx, event.ObjectID, *key); err != nil {
-			if code, answered := stripeapi.AnsweredWithError(err); answered {
-				var recorded bool
-				recordErr := s.db.QueryRow(ctx, "select public.record_cancellation_failed($1, $2)", *key, code).Scan(&recorded)
-				return errors.Join(err, recordErr)
-			}
-			return err
-		}
-		var recorded bool
-		return s.db.QueryRow(ctx, "select public.record_payment_canceled($1)", event.ObjectID).Scan(&recorded)
-	}()
-	if err != nil {
+	if err := holds.Release(ctx, s.db, s.stripe, event.ObjectID); err != nil {
 		slog.Error("late hold not released",
 			"event_id", event.ID, "object_id", event.ObjectID, "err", err)
 	}

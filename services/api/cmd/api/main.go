@@ -14,6 +14,7 @@ import (
 	"github.com/naman47vyas/OneCart/services/api/internal/auth"
 	"github.com/naman47vyas/OneCart/services/api/internal/config"
 	"github.com/naman47vyas/OneCart/services/api/internal/db"
+	"github.com/naman47vyas/OneCart/services/api/internal/holds"
 	"github.com/naman47vyas/OneCart/services/api/internal/httpapi"
 	"github.com/naman47vyas/OneCart/services/api/internal/stripeapi"
 )
@@ -52,8 +53,9 @@ func run() error {
 	verifier := auth.New(cfg.SupabaseURL)
 	verifier.Refresh(ctx)
 
+	stripe := stripeapi.New(cfg.StripeSecretKey)
 	srv := &http.Server{
-		Handler:           httpapi.NewServer(pool, verifier, stripeapi.New(cfg.StripeSecretKey), cfg.StripeWebhookSecret).Routes(),
+		Handler:           httpapi.NewServer(pool, verifier, stripe, cfg.StripeWebhookSecret).Routes(),
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 
@@ -64,6 +66,12 @@ func run() error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	log.Printf("listening on port %d", cfg.Port)
+
+	timerDone := make(chan struct{})
+	go func() {
+		defer close(timerDone)
+		holds.NewTimer(pool, stripe, cfg.TimerInterval).Run(ctx)
+	}()
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(listener) }()
@@ -87,6 +95,13 @@ func run() error {
 	}
 	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve: %w", err)
+	}
+	// Let the timer record the cancel it is in the middle of. If this runs out,
+	// the attempt stays open and the next start picks it up.
+	select {
+	case <-timerDone:
+	case <-shutdownCtx.Done():
+		log.Print("timer did not finish in time")
 	}
 	return nil
 }
