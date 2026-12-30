@@ -23,7 +23,41 @@ type Client struct {
 }
 
 func New(secretKey string) *Client {
-	return &Client{sc: stripe.NewClient(secretKey)}
+	return newClient(secretKey, stripe.BackendConfig{})
+}
+
+func newClient(secretKey string, cfg stripe.BackendConfig) *Client {
+	// Stripe's library would print every error in full, card and billing details
+	// included. The caller logs what callError keeps.
+	cfg.LeveledLogger = &stripe.LeveledLogger{Level: stripe.LevelNull}
+	return &Client{sc: stripe.NewClient(secretKey, stripe.WithBackends(stripe.NewBackendsWithConfig(&cfg)))}
+}
+
+// callError is what every failed call returns. The text of a *stripe.Error is the
+// whole response: the PaymentIntent, the card and the billing details. This one is
+// safe to log, and errors.As still finds the *stripe.Error behind it.
+type callError struct {
+	action string
+	piID   string // empty while there is none yet
+	err    error
+}
+
+func (e *callError) Unwrap() error { return e.err }
+
+func (e *callError) Error() string {
+	where := e.action
+	if e.piID != "" {
+		where += " " + e.piID
+	}
+	var se *stripe.Error
+	if !errors.As(e.err, &se) {
+		return where + ": " + e.err.Error() // no answer from Stripe, for example a timeout
+	}
+	code := string(se.Code)
+	if code == "" {
+		code = string(se.Type)
+	}
+	return fmt.Sprintf("%s: %s: %s (request %s)", where, code, se.Msg, se.RequestID)
 }
 
 // CreatePaymentIntent makes an unconfirmed PaymentIntent. Nothing is held on the
@@ -42,7 +76,7 @@ func (c *Client) CreatePaymentIntent(ctx context.Context, amountCents int64, cur
 
 	pi, err := c.sc.V1PaymentIntents.Create(ctx, params)
 	if err != nil {
-		return "", fmt.Errorf("create PaymentIntent: %w", err)
+		return "", &callError{"create PaymentIntent", "", err}
 	}
 	return pi.ID, nil
 }
@@ -61,7 +95,7 @@ func (c *Client) ConfirmPaymentIntent(ctx context.Context, piID, paymentMethodID
 
 	pi, err := c.sc.V1PaymentIntents.Confirm(ctx, piID, params)
 	if err != nil {
-		return "", "", fmt.Errorf("confirm PaymentIntent %s: %w", piID, err)
+		return "", "", &callError{"confirm PaymentIntent", piID, err}
 	}
 	return string(pi.Status), pi.ClientSecret, nil
 }
@@ -77,7 +111,7 @@ func (c *Client) CapturePaymentIntent(ctx context.Context, piID string, amountCe
 
 	pi, err := c.sc.V1PaymentIntents.Capture(ctx, piID, params)
 	if err != nil {
-		return "", fmt.Errorf("capture PaymentIntent %s: %w", piID, err)
+		return "", &callError{"capture PaymentIntent", piID, err}
 	}
 	return string(pi.Status), nil
 }
@@ -152,7 +186,7 @@ func (c *Client) CancelPaymentIntent(ctx context.Context, piID, idempotencyKey s
 	params.SetIdempotencyKey(idempotencyKey)
 
 	if _, err := c.sc.V1PaymentIntents.Cancel(ctx, piID, params); err != nil {
-		return fmt.Errorf("cancel PaymentIntent %s: %w", piID, err)
+		return &callError{"cancel PaymentIntent", piID, err}
 	}
 	return nil
 }
@@ -173,7 +207,7 @@ func (c *Client) RefundPaymentIntent(ctx context.Context, piID string, amountCen
 
 	refund, err := c.sc.V1Refunds.Create(ctx, params)
 	if err != nil {
-		return "", "", fmt.Errorf("refund PaymentIntent %s: %w", piID, err)
+		return "", "", &callError{"refund PaymentIntent", piID, err}
 	}
 	return refund.ID, string(refund.Status), nil
 }
@@ -189,7 +223,7 @@ func (c *Client) RetrievePaymentIntent(ctx context.Context, piID string) (status
 
 	pi, err := c.sc.V1PaymentIntents.Retrieve(ctx, piID, params)
 	if err != nil {
-		return "", 0, time.Time{}, fmt.Errorf("retrieve PaymentIntent %s: %w", piID, err)
+		return "", 0, time.Time{}, &callError{"retrieve PaymentIntent", piID, err}
 	}
 	if ch := pi.LatestCharge; ch != nil && ch.PaymentMethodDetails != nil &&
 		ch.PaymentMethodDetails.Card != nil && ch.PaymentMethodDetails.Card.CaptureBefore > 0 {

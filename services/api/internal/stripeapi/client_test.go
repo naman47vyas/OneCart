@@ -3,6 +3,7 @@ package stripeapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,14 +30,14 @@ func fakeStripe(t *testing.T, code int, body string) (*Client, *request) {
 		raw, _ := io.ReadAll(r.Body)
 		got.line, got.key = r.Method+" "+r.URL.Path, r.Header.Get("Idempotency-Key")
 		got.form, _ = url.ParseQuery(strings.Trim(r.URL.RawQuery+"&"+string(raw), "&"))
+		w.Header().Set("Request-Id", "req_1")
 		w.WriteHeader(code)
 		io.WriteString(w, body)
 	}))
 	t.Cleanup(srv.Close)
-	backends := stripe.NewBackendsWithConfig(&stripe.BackendConfig{
+	return newClient("sk_test_fake", stripe.BackendConfig{
 		URL: stripe.String(srv.URL), MaxNetworkRetries: stripe.Int64(0),
-	})
-	return &Client{sc: stripe.NewClient("sk_test_fake", stripe.WithBackends(backends))}, got
+	}), got
 }
 
 // The whole form is compared, so an extra or missing parameter fails too.
@@ -130,6 +131,54 @@ func TestDeclineIsReadable(t *testing.T) {
 	var se *stripe.Error
 	if !errors.As(err, &se) || se.Type != stripe.ErrorTypeCard || se.Msg != "Your card was declined." {
 		t.Fatalf("decline not readable from %v", err)
+	}
+}
+
+// Stripe's errors carry the card and the customer's details. None of it may reach
+// the logs, neither through our own error text nor through Stripe's library.
+func TestErrorsLeaveOutCustomerDetails(t *testing.T) {
+	const details = `"payment_method":{"id":"pm_SECRET","card":{"last4":"SECRET"}},
+		"payment_intent":{"id":"pi_1","client_secret":"SECRET","last_payment_error":{"payment_method":{
+			"billing_details":{"name":"SECRET","email":"SECRET"},"card":{"last4":"SECRET","fingerprint":"SECRET"}}}}`
+	tests := []struct {
+		name string
+		code int
+		body string
+		want string
+	}{
+		{"declined", 402, `"type":"card_error","code":"card_declined","message":"Your card was declined."`,
+			"card_declined: Your card was declined."},
+		// The library prints these at its default level, but not declines.
+		{"refused", 400, `"type":"invalid_request_error","code":"resource_missing","message":"No such PaymentMethod"`,
+			"resource_missing: No such PaymentMethod"},
+		{"no code", 500, `"type":"api_error","message":"Something went wrong"`, "api_error: Something went wrong"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := fakeStripe(t, tt.code, `{"error":{`+tt.body+`,`+details+`}}`)
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr := os.Stdout, os.Stderr
+			os.Stdout, os.Stderr = w, w
+			_, _, callErr := c.ConfirmPaymentIntent(context.Background(), "pi_1", "pm_1", "k")
+			os.Stdout, os.Stderr = stdout, stderr
+			w.Close()
+			if printed, _ := io.ReadAll(r); len(printed) > 0 {
+				t.Errorf("the library printed %s", printed)
+			}
+
+			// Wrapped and joined, the way the callers log it.
+			got := errors.Join(fmt.Errorf("pay: %w", callErr)).Error()
+			if want := "pay: confirm PaymentIntent pi_1: " + tt.want + " (request req_1)"; got != want {
+				t.Errorf("got  %s\nwant %s", got, want)
+			}
+			var se *stripe.Error
+			if !errors.As(callErr, &se) {
+				t.Error("callers can no longer read the Stripe error")
+			}
+		})
 	}
 }
 
