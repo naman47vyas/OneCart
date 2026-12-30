@@ -1,0 +1,118 @@
+package stripeapi
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/stripe/stripe-go/v87"
+)
+
+// Client makes the Stripe calls. It never builds an idempotency key: the caller
+// passes the one recorded in the database, so a retry reuses it.
+//
+// When Stripe answers with an error it is wrapped as *stripe.Error, so callers can
+// read the decline code with errors.As. Only a card_error is a definite decline.
+// After a timeout or a Stripe server error the outcome is unknown: Stripe may
+// have done the work.
+type Client struct {
+	sc *stripe.Client
+}
+
+func New(secretKey string) *Client {
+	return &Client{sc: stripe.NewClient(secretKey)}
+}
+
+// CreatePaymentIntent makes an unconfirmed PaymentIntent. Nothing is held on the
+// card until it is confirmed, and nothing is charged until it is captured.
+func (c *Client) CreatePaymentIntent(ctx context.Context, amountCents int64, currency string, orderID uuid.UUID, idempotencyKey string) (piID string, err error) {
+	params := &stripe.PaymentIntentCreateParams{
+		Amount:        stripe.Int64(amountCents),
+		Currency:      stripe.String(currency),
+		CaptureMethod: stripe.String(string(stripe.PaymentIntentCaptureMethodManual)),
+		// Without this Stripe offers every method enabled in the dashboard,
+		// including ones that cannot place a hold.
+		AllowedPaymentMethodTypes: []*string{stripe.String("card")},
+		Metadata:                  map[string]string{"order_id": orderID.String()},
+	}
+	params.SetIdempotencyKey(idempotencyKey)
+
+	pi, err := c.sc.V1PaymentIntents.Create(ctx, params)
+	if err != nil {
+		return "", fmt.Errorf("create PaymentIntent: %w", err)
+	}
+	return pi.ID, nil
+}
+
+// ConfirmPaymentIntent asks the bank for the hold on the given card. The hold is
+// in place only when the status is requires_capture. A decline is an error.
+func (c *Client) ConfirmPaymentIntent(ctx context.Context, piID, paymentMethodID, idempotencyKey string) (status string, err error) {
+	params := &stripe.PaymentIntentConfirmParams{
+		PaymentMethod: stripe.String(paymentMethodID),
+	}
+	params.SetIdempotencyKey(idempotencyKey)
+
+	pi, err := c.sc.V1PaymentIntents.Confirm(ctx, piID, params)
+	if err != nil {
+		return "", fmt.Errorf("confirm PaymentIntent %s: %w", piID, err)
+	}
+	return string(pi.Status), nil
+}
+
+// CapturePaymentIntent takes the money. It works once per PaymentIntent: Stripe
+// releases whatever part of the hold is not captured.
+func (c *Client) CapturePaymentIntent(ctx context.Context, piID string, amountCents int64, idempotencyKey string) (status string, err error) {
+	params := &stripe.PaymentIntentCaptureParams{
+		// Always sent. Without it Stripe captures the full hold.
+		AmountToCapture: stripe.Int64(amountCents),
+	}
+	params.SetIdempotencyKey(idempotencyKey)
+
+	pi, err := c.sc.V1PaymentIntents.Capture(ctx, piID, params)
+	if err != nil {
+		return "", fmt.Errorf("capture PaymentIntent %s: %w", piID, err)
+	}
+	return string(pi.Status), nil
+}
+
+// CancelPaymentIntent releases the hold, if there is one.
+func (c *Client) CancelPaymentIntent(ctx context.Context, piID, idempotencyKey string) error {
+	params := &stripe.PaymentIntentCancelParams{}
+	params.SetIdempotencyKey(idempotencyKey)
+
+	if _, err := c.sc.V1PaymentIntents.Cancel(ctx, piID, params); err != nil {
+		return fmt.Errorf("cancel PaymentIntent %s: %w", piID, err)
+	}
+	return nil
+}
+
+// RefundPaymentIntent returns captured money. Stripe only accepts duplicate,
+// fraudulent or requested_by_customer as the reason; an empty one is not sent.
+// The status can still change later, from succeeded to failed included.
+func (c *Client) RefundPaymentIntent(ctx context.Context, piID string, amountCents int64, idempotencyKey, reason string) (refundID, status string, err error) {
+	params := &stripe.RefundCreateParams{
+		PaymentIntent: stripe.String(piID),
+		// Always sent. Without it Stripe refunds everything that is left.
+		Amount: stripe.Int64(amountCents),
+	}
+	if reason != "" {
+		params.Reason = stripe.String(reason)
+	}
+	params.SetIdempotencyKey(idempotencyKey)
+
+	refund, err := c.sc.V1Refunds.Create(ctx, params)
+	if err != nil {
+		return "", "", fmt.Errorf("refund PaymentIntent %s: %w", piID, err)
+	}
+	return refund.ID, string(refund.Status), nil
+}
+
+// RetrievePaymentIntent reads the current state, to settle an unknown outcome.
+// It changes nothing, so it takes no idempotency key.
+func (c *Client) RetrievePaymentIntent(ctx context.Context, piID string) (status string, amountCapturableCents int64, err error) {
+	pi, err := c.sc.V1PaymentIntents.Retrieve(ctx, piID, nil)
+	if err != nil {
+		return "", 0, fmt.Errorf("retrieve PaymentIntent %s: %w", piID, err)
+	}
+	return string(pi.Status), pi.AmountCapturable, nil
+}
