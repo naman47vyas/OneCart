@@ -143,6 +143,18 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 - Delivery proof is a timestamp, a geolocation, and a photo or signature. If a customer says an order never arrived, the platform decides on that evidence. The customer is refunded when delivery proof is disputed or absent, never automatically on a delivered record, and the platform absorbs the loss. The shop is owed the same either way.
 
 
+### Decided while building
+
+- When the payment is taken the customer is told: "Your payment of $8 was taken. Thank you."
+
+- If the card hold expires before we could take the payment, the platform bears what the shops are owed. An order still on its way is cancelled: "Your payment hold expired, so your order was cancelled. You have not been charged." An order already delivered stays delivered, and the customer gets the final message in the table below.
+
+- If a driver gives up with goods on board after the customer was charged, the customer is refunded in full, the shops stay owed, and the platform bears it.
+
+- Recording a delivery answers `delivered`, `delivered_without_code`, `wrong_code` or `code_locked`. A wrong code is an answer and not an error, because an error would roll back the count of wrong guesses. After five wrong codes only proof alone can deliver the order.
+
+- A claim can be opened at any time after delivery. This is provisional: there is no time window yet. It cannot be opened once the door code confirmed the receipt.
+
 ## When things go wrong
 
 | Trigger | Money | Shop owed | Customer sees |
@@ -221,3 +233,7 @@ Tests assert that every failure case produces the customer message from the tabl
 - **Refunds that fail after being reported**: a refund can still fail after Stripe reports it as succeeded, so a customer may be told it's complete and then corrected.
 - **Customer can't be reached or refuses the goods**: not decided. The rules here only cover the driver failing to deliver, not the customer failing to receive.
 - **Human review**: a handover the shop never accepted, a repeated handover, or a quantity above what the shop accepted needs a person to look at it, so these should go to customer support. Not decided: whether this is built in this version, and what happens to the slice's money during a review.
+- **Claims have no time window**: see above, provisional.
+- **No growing delay between retries**: a capture, refund or cancellation that keeps failing is tried again on every pass of the timer.
+- **A refund without any answer from Stripe for 23 hours**: it is not sent again, because Stripe forgets keys after 24 hours and a second request could pay out twice. A person has to look at it.
+- **Not tested end to end**: webhooks delivered by Stripe itself, and a 3DS challenge completed in a browser.
