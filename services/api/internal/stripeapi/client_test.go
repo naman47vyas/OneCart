@@ -214,7 +214,7 @@ func TestLive(t *testing.T) {
 	if !strings.HasPrefix(key, "sk_test_") {
 		t.Skip("STRIPE_SECRET_KEY is not set to a test mode key")
 	}
-	ctx, c := context.Background(), New(key)
+	ctx, c := context.Background(), New(key, "")
 
 	// A fresh order ID, so the keys are new on every run.
 	newHold := func(t *testing.T) (uuid.UUID, string) {

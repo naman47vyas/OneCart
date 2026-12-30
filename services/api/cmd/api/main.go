@@ -53,7 +53,7 @@ func run() error {
 	verifier := auth.New(cfg.SupabaseURL)
 	verifier.Refresh(ctx)
 
-	stripe := stripeapi.New(cfg.StripeSecretKey)
+	stripe := stripeapi.New(cfg.StripeSecretKey, cfg.StripeAPIURL)
 	srv := &http.Server{
 		Handler:           httpapi.NewServer(pool, verifier, stripe, cfg.StripeWebhookSecret).Routes(),
 		ReadHeaderTimeout: readHeaderTimeout,

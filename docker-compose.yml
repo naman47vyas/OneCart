@@ -1,0 +1,174 @@
+# OneCart on one machine: Postgres, the two parts of Supabase it uses, and the service.
+#   cp .env.example .env && docker compose up --build
+# Every key and password in this file is made up for local use and protects nothing.
+# Ports are open to this machine only. Do not put this stack on a server as it is.
+name: onecart
+
+x-local-keys:
+  db-password: &db-password postgres
+  jwt-secret: &jwt-secret onecart-local-only-secret-never-use-this-anywhere-else
+  # ES256, as on Supabase: auth signs with the first, the API checks with the second.
+  signing-keys: &signing-keys '[{"kty":"EC","crv":"P-256","alg":"ES256","use":"sig","kid":"onecart-local","x":"a8In-EmEUhXlK1rg4vDw6d4qvrR-YCiZJ7EuM3KA7JA","y":"Egh-mK_x1FH0uitF_ebRcB_6Gv1JxWYZ1P3tcOGzYWc","key_ops":["sign","verify"],"d":"XAQxpZ9iiY8p52SN4GymLA_sqndEUhujT_GNtQALLGs"}]'
+  verify-keys: &verify-keys '{"keys":[{"kty":"EC","crv":"P-256","alg":"ES256","use":"sig","kid":"onecart-local","x":"a8In-EmEUhXlK1rg4vDw6d4qvrR-YCiZJ7EuM3KA7JA","y":"Egh-mK_x1FH0uitF_ebRcB_6Gv1JxWYZ1P3tcOGzYWc","key_ops":["verify"]},{"kty":"oct","alg":"HS256","k":"b25lY2FydC1sb2NhbC1vbmx5LXNlY3JldC1uZXZlci11c2UtdGhpcy1hbnl3aGVyZS1lbHNl"}]}'
+  anon-key: &anon-key eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJvbmVjYXJ0LWxvY2FsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjcyMjU2MDAsImV4cCI6MjA4Mjc1ODQwMH0.xRYINuAO1u5t8a9DQnX4x5o4QssJ4Iqb38OT84EsoJ0
+  service-role-key: &service-role-key eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJvbmVjYXJ0LWxvY2FsIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc2NzIyNTYwMCwiZXhwIjoyMDgyNzU4NDAwfQ.Ve7fk6vYSYLDOgKhN6ng_R5CI4KLgqjDS8S-1G9ZitY
+
+services:
+  db:
+    image: public.ecr.aws/supabase/postgres:17.6.1.156
+    environment:
+      POSTGRES_PASSWORD: *db-password
+      POSTGRES_HOST: /var/run/postgresql
+      JWT_SECRET: *jwt-secret
+      JWT_EXP: "3600"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - db-config:/etc/postgresql-custom
+      - ./deploy/roles.sql:/etc/postgresql.schema.sql:ro
+    ports: ["127.0.0.1:${DB_PORT:-54322}:5432"]
+    healthcheck:
+      # Over TCP: during its first start the database listens on a socket only.
+      test: [CMD, pg_isready, -U, postgres, -h, 127.0.0.1]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
+  auth:
+    image: public.ecr.aws/supabase/gotrue:v2.194.0
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      # Part of every token. The service compares it with its SUPABASE_URL.
+      GOTRUE_JWT_ISSUER: http://kong:8000/auth/v1
+      API_EXTERNAL_URL: http://kong:8000/auth/v1
+      GOTRUE_SITE_URL: http://localhost:3000
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: "9999"
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgresql://supabase_auth_admin:postgres@db:5432/postgres
+      GOTRUE_JWT_KEYS: *signing-keys
+      GOTRUE_JWT_SECRET: *jwt-secret
+      GOTRUE_JWT_VALID_METHODS: HS256,ES256
+      GOTRUE_JWT_VALIDMETHODS: HS256,ES256
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_EXP: "3600"
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      # There is no mail server here.
+      GOTRUE_MAILER_AUTOCONFIRM: "true"
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:9999/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
+  # After auth, which creates auth.users.
+  migrate:
+    build: {context: ., target: tools}
+    depends_on:
+      db: {condition: service_healthy}
+      auth: {condition: service_healthy}
+    environment:
+      DATABASE_URL: &database-url postgresql://postgres:postgres@db:5432/postgres
+    volumes: ["./:/app:ro"]
+    command: [bash, deploy/migrate.sh]
+
+  rest:
+    image: public.ecr.aws/supabase/postgrest:v14.15
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      PGRST_DB_URI: postgresql://authenticator:postgres@db:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_EXTRA_SEARCH_PATH: public,extensions
+      PGRST_DB_MAX_ROWS: "1000"
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: *verify-keys
+      PGRST_ADMIN_SERVER_PORT: "3001"
+      # The health check only accepts a local address.
+      PGRST_ADMIN_SERVER_HOST: localhost
+    healthcheck:
+      test: [CMD, /bin/postgrest, --ready]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  kong:
+    image: public.ecr.aws/supabase/kong:2.8.1
+    depends_on:
+      auth: {condition: service_healthy}
+      rest: {condition: service_healthy}
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      KONG_NGINX_WORKER_PROCESSES: "1"
+    volumes: ["./deploy/kong.yml:/home/kong/kong.yml:ro"]
+    ports: ["127.0.0.1:${SUPABASE_PORT:-54321}:8000"]
+    healthcheck:
+      test: [CMD, kong, health]
+      interval: 2s
+      timeout: 10s
+      retries: 20
+
+  seed:
+    build: {context: ., target: tools}
+    depends_on:
+      kong: {condition: service_healthy}
+    environment:
+      DATABASE_URL: *database-url
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_SERVICE_ROLE_KEY: *service-role-key
+      SEED_PASSWORD: ${SEED_PASSWORD:-}
+    volumes: ["./:/app:ro", "seed-state:/state"]
+    command: [bash, deploy/seed.sh]
+
+  # Idle unless DEMO_FAKE_STRIPE is set.
+  fake-stripe:
+    build: {context: ., target: fake-stripe}
+    healthcheck: &web-health
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:12111/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: {context: ., target: api}
+    depends_on:
+      seed: {condition: service_completed_successfully}
+      fake-stripe: {condition: service_healthy}
+    environment:
+      DATABASE_URL: *database-url
+      # Without /auth/v1, which the service adds.
+      SUPABASE_URL: http://kong:8000
+      STRIPE_SECRET_KEY: &stripe-key "${STRIPE_SECRET_KEY:-sk_test_replace_me}"
+      STRIPE_API_URL: &stripe-url "${DEMO_FAKE_STRIPE:+http://fake-stripe:12111}"
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-whsec_replace_me}
+      TIMER_INTERVAL: ${TIMER_INTERVAL:-5s}
+      PORT: "8080"
+    ports: ["127.0.0.1:${API_PORT:-8080}:8080"]
+    healthcheck:
+      <<: *web-health
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:8080/healthz"]
+
+  # Not part of "up". scripts/demo.sh runs it.
+  demo:
+    profiles: [demo]
+    build: {context: ., target: tools}
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      DATABASE_URL: *database-url
+      SUPABASE_URL: http://kong:8000
+      API_URL: http://api:8080
+      ANON_KEY: *anon-key
+      STRIPE_SECRET_KEY: *stripe-key
+      STRIPE_API_URL: *stripe-url
+    volumes: ["./:/app:ro", "seed-state:/state:ro"]
+    command: [bash, deploy/demo.sh]
+
+volumes:
+  db-data:
+  db-config:
+  seed-state:

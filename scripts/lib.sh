@@ -11,6 +11,7 @@ need() {
 # Docker, which Supabase needs anyway.
 run_sql() {
   local psql=(psql)
+  command -v psql >/dev/null || need docker
   command -v psql >/dev/null || psql=(docker run --quiet --rm -i --network host postgres:17-alpine psql)
   "${psql[@]}" "$DATABASE_URL" -v ON_ERROR_STOP=1 -qtA
 }

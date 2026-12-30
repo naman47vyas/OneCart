@@ -22,8 +22,13 @@ type Client struct {
 	sc *stripe.Client
 }
 
-func New(secretKey string) *Client {
-	return newClient(secretKey, stripe.BackendConfig{})
+// New talks to Stripe, or to apiURL if it is not empty.
+func New(secretKey, apiURL string) *Client {
+	var cfg stripe.BackendConfig
+	if apiURL != "" {
+		cfg.URL = stripe.String(apiURL)
+	}
+	return newClient(secretKey, cfg)
 }
 
 func newClient(secretKey string, cfg stripe.BackendConfig) *Client {
