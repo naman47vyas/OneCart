@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v87"
@@ -18,7 +19,7 @@ import (
 
 type request struct {
 	line, key string
-	form      url.Values
+	form      url.Values // query string and body together
 }
 
 // fakeStripe answers every call with one response and records what was sent.
@@ -27,7 +28,7 @@ func fakeStripe(t *testing.T, code int, body string) (*Client, *request) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		got.line, got.key = r.Method+" "+r.URL.Path, r.Header.Get("Idempotency-Key")
-		got.form, _ = url.ParseQuery(string(raw))
+		got.form, _ = url.ParseQuery(strings.Trim(r.URL.RawQuery+"&"+string(raw), "&"))
 		w.WriteHeader(code)
 		io.WriteString(w, body)
 	}))
@@ -58,13 +59,13 @@ func TestRequests(t *testing.T) {
 				"amount": {"1000"}, "currency": {"usd"}, "capture_method": {"manual"},
 				"allowed_payment_method_types[0]": {"card"}, "metadata[order_id]": {orderID.String()}}},
 			[]any{"pi_1"}},
-		{"confirm", `{"id":"pi_1","status":"requires_capture"}`,
+		{"confirm", `{"id":"pi_1","status":"requires_action","client_secret":"cs_1"}`,
 			func(c *Client) ([]any, error) {
-				s, err := c.ConfirmPaymentIntent(ctx, "pi_1", "pm_1", "k")
-				return []any{s}, err
+				s, secret, err := c.ConfirmPaymentIntent(ctx, "pi_1", "pm_1", "k")
+				return []any{s, secret}, err
 			},
 			request{"POST /v1/payment_intents/pi_1/confirm", "k", url.Values{"payment_method": {"pm_1"}}},
-			[]any{"requires_capture"}},
+			[]any{"requires_action", "cs_1"}},
 		{"capture", `{"id":"pi_1","status":"succeeded"}`,
 			func(c *Client) ([]any, error) {
 				s, err := c.CapturePaymentIntent(ctx, "pi_1", 800, "k")
@@ -90,13 +91,21 @@ func TestRequests(t *testing.T) {
 			},
 			request{"POST /v1/refunds", "k", url.Values{"payment_intent": {"pi_1"}, "amount": {"300"}}},
 			[]any{"re_1", "succeeded"}},
-		{"retrieve", `{"id":"pi_1","status":"requires_capture","amount_capturable":1000}`,
+		{"retrieve", `{"id":"pi_1","status":"requires_capture","amount_capturable":1000,
+			"latest_charge":{"id":"ch_1","payment_method_details":{"card":{"capture_before":1800000000}}}}`,
 			func(c *Client) ([]any, error) {
-				s, n, err := c.RetrievePaymentIntent(ctx, "pi_1")
-				return []any{s, n}, err
+				s, n, before, err := c.RetrievePaymentIntent(ctx, "pi_1")
+				return []any{s, n, before}, err
 			},
-			request{"GET /v1/payment_intents/pi_1", "", url.Values{}},
-			[]any{"requires_capture", int64(1000)}},
+			request{"GET /v1/payment_intents/pi_1", "", url.Values{"expand[0]": {"latest_charge"}}},
+			[]any{"requires_capture", int64(1000), time.Unix(1800000000, 0)}},
+		{"retrieve before any hold", `{"id":"pi_1","status":"requires_action","latest_charge":null}`,
+			func(c *Client) ([]any, error) {
+				s, n, before, err := c.RetrievePaymentIntent(ctx, "pi_1")
+				return []any{s, n, before}, err
+			},
+			request{"GET /v1/payment_intents/pi_1", "", url.Values{"expand[0]": {"latest_charge"}}},
+			[]any{"requires_action", int64(0), time.Time{}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -117,7 +126,7 @@ func TestRequests(t *testing.T) {
 
 func TestDeclineIsReadable(t *testing.T) {
 	c, _ := fakeStripe(t, 402, `{"error":{"type":"card_error","code":"card_declined","message":"Your card was declined."}}`)
-	_, err := c.ConfirmPaymentIntent(context.Background(), "pi_1", "pm_1", "k")
+	_, _, err := c.ConfirmPaymentIntent(context.Background(), "pi_1", "pm_1", "k")
 	var se *stripe.Error
 	if !errors.As(err, &se) || se.Type != stripe.ErrorTypeCard || se.Msg != "Your card was declined." {
 		t.Fatalf("decline not readable from %v", err)
@@ -139,12 +148,14 @@ func TestLive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 1)); err != nil || s != "requires_capture" {
+		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 1)); err != nil || s != "requires_capture" {
 			t.Fatalf("confirm: %s, %v", s, err)
 		}
-		if s, n, err := c.RetrievePaymentIntent(ctx, pi); err != nil || s != "requires_capture" || n != 1000 {
-			t.Fatalf("retrieve: %s, %d, %v", s, n, err)
+		s, n, before, err := c.RetrievePaymentIntent(ctx, pi)
+		if err != nil || s != "requires_capture" || n != 1000 || !before.After(time.Now()) {
+			t.Fatalf("retrieve: %s, %d, %v, %v", s, n, before, err)
 		}
+		t.Logf("hold expires in %s", time.Until(before).Round(time.Hour))
 		return id, pi
 	}
 
@@ -167,8 +178,27 @@ func TestLive(t *testing.T) {
 		if err := c.CancelPaymentIntent(ctx, pi, "test-cancel-"+id.String()); err != nil {
 			t.Fatal(err)
 		}
-		if s, n, err := c.RetrievePaymentIntent(ctx, pi); err != nil || s != "canceled" || n != 0 {
+		if s, n, _, err := c.RetrievePaymentIntent(ctx, pi); err != nil || s != "canceled" || n != 0 {
 			t.Fatalf("retrieve: %s, %d, %v", s, n, err)
+		}
+	})
+	t.Run("3DS card, then another card", func(t *testing.T) {
+		t.Parallel()
+		id := uuid.New()
+		pi, err := c.CreatePaymentIntent(ctx, 1000, "usd", id, "test-create-"+id.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, secret, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_threeDSecure2Required", AuthorizeKey(id, 1))
+		if err != nil || s != "requires_action" || secret == "" {
+			t.Fatalf("confirm: %s, has secret: %t, %v", s, secret != "", err)
+		}
+		if s, n, before, err := c.RetrievePaymentIntent(ctx, pi); err != nil || s != "requires_action" || n != 0 || !before.IsZero() {
+			t.Fatalf("retrieve: %s, %d, %v, %v", s, n, before, err)
+		}
+		// The customer leaves the challenge unfinished and switches cards.
+		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 2)); err != nil || s != "requires_capture" {
+			t.Fatalf("switch card: %s, %v", s, err)
 		}
 	})
 	t.Run("decline, then another card", func(t *testing.T) {
@@ -178,12 +208,12 @@ func TestLive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = c.ConfirmPaymentIntent(ctx, pi, "pm_card_chargeDeclined", AuthorizeKey(id, 1))
+		_, _, err = c.ConfirmPaymentIntent(ctx, pi, "pm_card_chargeDeclined", AuthorizeKey(id, 1))
 		var se *stripe.Error
 		if !errors.As(err, &se) || se.Type != stripe.ErrorTypeCard {
 			t.Fatalf("want a decline, got %v", err)
 		}
-		if s, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 2)); err != nil || s != "requires_capture" {
+		if s, _, err := c.ConfirmPaymentIntent(ctx, pi, "pm_card_visa", AuthorizeKey(id, 2)); err != nil || s != "requires_capture" {
 			t.Fatalf("second card: %s, %v", s, err)
 		}
 	})

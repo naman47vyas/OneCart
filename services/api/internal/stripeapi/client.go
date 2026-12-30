@@ -3,6 +3,7 @@ package stripeapi
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stripe/stripe-go/v87"
@@ -46,7 +47,11 @@ func (c *Client) CreatePaymentIntent(ctx context.Context, amountCents int64, cur
 
 // ConfirmPaymentIntent asks the bank for the hold on the given card. The hold is
 // in place only when the status is requires_capture. A decline is an error.
-func (c *Client) ConfirmPaymentIntent(ctx context.Context, piID, paymentMethodID, idempotencyKey string) (status string, err error) {
+//
+// requires_action means the bank wants the customer to approve the payment (3DS)
+// and there is no hold yet. The customer's app finishes it with clientSecret,
+// which must only go to that customer and never into a log.
+func (c *Client) ConfirmPaymentIntent(ctx context.Context, piID, paymentMethodID, idempotencyKey string) (status, clientSecret string, err error) {
 	params := &stripe.PaymentIntentConfirmParams{
 		PaymentMethod: stripe.String(paymentMethodID),
 	}
@@ -54,9 +59,9 @@ func (c *Client) ConfirmPaymentIntent(ctx context.Context, piID, paymentMethodID
 
 	pi, err := c.sc.V1PaymentIntents.Confirm(ctx, piID, params)
 	if err != nil {
-		return "", fmt.Errorf("confirm PaymentIntent %s: %w", piID, err)
+		return "", "", fmt.Errorf("confirm PaymentIntent %s: %w", piID, err)
 	}
-	return string(pi.Status), nil
+	return string(pi.Status), pi.ClientSecret, nil
 }
 
 // CapturePaymentIntent takes the money. It works once per PaymentIntent: Stripe
@@ -108,11 +113,21 @@ func (c *Client) RefundPaymentIntent(ctx context.Context, piID string, amountCen
 }
 
 // RetrievePaymentIntent reads the current state, to settle an unknown outcome.
-// It changes nothing, so it takes no idempotency key.
-func (c *Client) RetrievePaymentIntent(ctx context.Context, piID string) (status string, amountCapturableCents int64, err error) {
-	pi, err := c.sc.V1PaymentIntents.Retrieve(ctx, piID, nil)
+// captureBefore is when the hold expires, and is the zero time if Stripe reports
+// none, for example before any hold. It changes nothing, so it takes no
+// idempotency key.
+func (c *Client) RetrievePaymentIntent(ctx context.Context, piID string) (status string, amountCapturableCents int64, captureBefore time.Time, err error) {
+	params := &stripe.PaymentIntentRetrieveParams{}
+	// The expiry is on the charge, which Stripe sends as a bare ID unless asked.
+	params.AddExpand("latest_charge")
+
+	pi, err := c.sc.V1PaymentIntents.Retrieve(ctx, piID, params)
 	if err != nil {
-		return "", 0, fmt.Errorf("retrieve PaymentIntent %s: %w", piID, err)
+		return "", 0, time.Time{}, fmt.Errorf("retrieve PaymentIntent %s: %w", piID, err)
 	}
-	return string(pi.Status), pi.AmountCapturable, nil
+	if ch := pi.LatestCharge; ch != nil && ch.PaymentMethodDetails != nil &&
+		ch.PaymentMethodDetails.Card != nil && ch.PaymentMethodDetails.Card.CaptureBefore > 0 {
+		captureBefore = time.Unix(ch.PaymentMethodDetails.Card.CaptureBefore, 0)
+	}
+	return string(pi.Status), pi.AmountCapturable, captureBefore, nil
 }

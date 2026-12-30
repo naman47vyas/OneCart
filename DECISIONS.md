@@ -27,6 +27,14 @@ I tested partial capture on the test account. Authorized 1000($10, stripe has am
 
 A second capture is refused ("the remainder of the authorized amount has been released"). So one partial capture charges exactly the delivered value and leaves nothing to refund for rejected or non-handed-over slices. Rejections and timeouts cost the customer nothing — they are released, not refunded.
 
+Some cards need the customer to approve the payment with their bank first (3DS). The hold is only placed after that approval:
+
+- Confirming such a card gives us `requires_action`. We record nothing on the order. The pay endpoint returns `{status: "requires_action", client_secret}` and the customer's app uses the secret to show the bank's challenge.
+- Customer completes the challenge: Stripe places the hold and sends `payment_intent.amount_capturable_updated`. That webhook opens the order, exactly as for a card without 3DS. It does not care which path placed the hold.
+- Customer abandons the challenge: nothing happens until the 30 minute payment deadline, then the order and its PaymentIntent are cancelled. The customer is told that payment was not completed and can start a new checkout.
+- Customer leaves the challenge and submits another card before the deadline: the unfinished attempt is closed as abandoned and the same PaymentIntent is confirmed with the new card. If the old challenge completed in the meantime, the hold already exists, so the new card is not used.
+- Challenge fails: Stripe sends `payment_intent.payment_failed`. We record the decline and the order stays awaiting payment, so the customer can retry with the same card or another one.
+
 Costs and Compromise: 
 
 The customer and the shops has to wait for the slowest one to get a release and recieve payment respectively. This is a customer experience problem. 
