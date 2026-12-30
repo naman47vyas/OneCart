@@ -4,6 +4,9 @@
 -- A changed item has accepted_quantity below quantity. A replacement is always for
 -- the whole item, so its accepted_quantity is 0. It counts only if the order's
 -- confirmation ends up confirmed; substitutions itself is never updated.
+--
+-- An item that is missing without a replacement leaves nothing to ask: it is left out
+-- whatever the customer says. A slice with only such changes is accepted at once.
 
 -- What the order comes to over the slices still in play. p_with_changes: true if the
 -- customer takes the changes, false if every changed item is left out.
@@ -49,6 +52,23 @@ begin
   end if;
   select o.customer_id into strict v_customer_id from public.orders o where o.id = p_order_id;
 
+  -- Missing items, now that the total is known. Only the first time: after a decline
+  -- the changed items are at 0 too, and that has its own message.
+  if not exists (select 1 from public.customer_confirmations c where c.order_id = p_order_id) then
+    insert into public.notifications (customer_id, order_id, slice_id, event_type, message_snapshot, idempotency_key)
+    select v_customer_id, p_order_id, s.id, 'item_left_out',
+           s.shop_name_snapshot || ' is out of the ' || i.quantity || ' ' || i.product_name_snapshot
+             || ' you ordered. It will be left out and your order total is now '
+             || public.format_cents(public.amended_total_cents(p_order_id, true)) || '.',
+           'item-' || i.id || '-left-out'
+    from public.order_slices s
+    join public.order_items i on i.slice_id = s.id
+    where s.order_id = p_order_id and s.status in ('accepted', 'awaiting_customer_confirmation')
+      and i.accepted_quantity = 0
+      and not exists (select 1 from public.substitutions sub where sub.order_item_id = i.id)
+    order by s.id, i.id;
+  end if;
+
   if exists (select 1 from public.order_slices s
              where s.order_id = p_order_id and s.status = 'awaiting_customer_confirmation') then
     insert into public.customer_confirmations (order_id, response_deadline)
@@ -65,27 +85,14 @@ begin
     insert into public.order_events (order_id, event_type) values (p_order_id, 'confirmation_requested');
 
     v_declined_total := public.amended_total_cents(p_order_id, false);
-    -- Items that are simply missing are left out whatever the customer answers. Not
-    -- the same as equal totals: a free replacement does not change the total either.
-    select case when bool_and(i.accepted_quantity = 0 and sub.id is null)
-                then string_agg(s.shop_name_snapshot || ' is out of the ' || i.quantity || ' '
-                                  || i.product_name_snapshot || ' you ordered. ', '' order by s.id, i.id)
-                  || 'Your order total will be ' || public.format_cents(v_declined_total) || ' either way.' end
-    into v_message
-    from public.order_slices s
-    join public.order_items i on i.slice_id = s.id and i.accepted_quantity < i.quantity
-    left join public.substitutions sub on sub.order_item_id = i.id
-    where s.order_id = p_order_id and s.status = 'awaiting_customer_confirmation';
-
     insert into public.notifications (customer_id, order_id, event_type, message_snapshot, idempotency_key)
     values (v_customer_id, p_order_id, 'confirmation_requested',
-            coalesce(v_message,
-              'Some items in your order changed. Please confirm within 30 minutes. If you confirm, your order total will be '
+            'Some items in your order changed. Please confirm within 30 minutes. If you confirm, your order total will be '
               || public.format_cents(public.amended_total_cents(p_order_id, true))
               || '. If you decline or do not answer, the changed items will be left out and '
               || case when v_declined_total = 0 then 'you will not be charged'
                       else 'your order total will be ' || public.format_cents(v_declined_total) end
-              || '. You are only charged for items that are handed over to the driver.'),
+              || '. You are only charged for items that are handed over to the driver.',
             'order-' || p_order_id || '-confirmation-requested');
     return false;
   end if;
@@ -139,6 +146,7 @@ declare
   v_product      public.products;
   v_change       record;
   v_substituted  boolean := false;
+  v_status       text := 'accepted'; -- until a change needs the customer's answer
 begin
   if jsonb_typeof(p_changes) is distinct from 'array' or jsonb_array_length(p_changes) = 0 then
     raise exception 'list the changed items';
@@ -181,6 +189,9 @@ begin
         raise exception 'a changed item needs a quantity below the one ordered';
       end if;
       update public.order_items set accepted_quantity = v_change.accepted_quantity where id = v_item.id;
+      -- Missing altogether: settle_slice_responses tells the customer.
+      continue when v_change.accepted_quantity = 0;
+      v_status := 'awaiting_customer_confirmation';
       insert into public.notifications (customer_id, order_id, slice_id, event_type, message_snapshot, idempotency_key)
       values (v_order.customer_id, v_order.id, p_slice_id, 'item_partially_accepted',
               v_slice.shop_name_snapshot || ' can supply ' || v_change.accepted_quantity || ' of the '
@@ -220,6 +231,7 @@ begin
                 || ' ' || v_item.product_name_snapshot || '.',
               'item-' || v_item.id || '-substitution-offered');
       v_substituted := true;
+      v_status := 'awaiting_customer_confirmation';
     end if;
   end loop;
 
@@ -228,7 +240,7 @@ begin
     raise exception 'nothing is left of this slice; reject it instead';
   end if;
 
-  update public.order_slices set status = 'awaiting_customer_confirmation' where id = p_slice_id;
+  update public.order_slices set status = v_status where id = p_slice_id;
   -- One response per slice, so a slice with both kinds of change is recorded as a
   -- substitution. The details hold all of it.
   insert into public.order_events (order_id, slice_id, event_type, actor_user_id, details_snapshot)
@@ -236,7 +248,7 @@ begin
           case when v_substituted then 'slice_substitution_offered' else 'slice_partially_accepted' end,
           auth.uid(), jsonb_build_object('changes', p_changes));
   perform public.settle_slice_responses(v_order.id);
-  return 'awaiting_customer_confirmation';
+  return v_status;
 end;
 $$;
 

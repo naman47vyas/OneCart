@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(54);
+select plan(65);
 
 -- a, b: customers. 1, 2: members of shops A and B.
 create function pg_temp.u(c text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-00000000000' || c)::uuid $$;
@@ -168,15 +168,31 @@ select is(pg_temp.message('late', 'confirmation_requested'),
   'Some items in your order changed. Please confirm within 30 minutes. If you confirm, your order total will be $2.50. If you decline or do not answer, the changed items will be left out and you will not be charged. You are only charged for items that are handed over to the driver.',
   'a silent shop does not hold up the question, and with nothing else left a decline costs nothing');
 
--- Items that are missing without a replacement
+-- Items that are missing without a replacement: nothing to ask
 select pg_temp.place('missing', array[1, 2, 4]);
-select pg_temp.amend('missing', pg_temp.partial('missing', 1, 0));
+select is(pg_temp.amend('missing', pg_temp.partial('missing', 1, 0)), 'accepted', 'a missing item needs no answer');
+select is((select count(*)::int from notifications where order_id = pg_temp.o('missing')), 0, 'no message until the total is known');
 select pg_temp.respond('missing', 2, true);
-select is(pg_temp.message('missing', 'confirmation_requested'),
-  'Shop A is out of the 2 Milk you ordered. Your order total will be $5 either way.', 'the agreed message when the answer changes nothing');
-select pg_temp.answer('missing', false);
-select is(pg_temp.accepted('missing') || ' ' || pg_temp.message('missing', 'confirmation_declined'),
-  'Milk 0,Bread 1,Soap 1 You declined the changes. The changed items will be left out and your order total is now $5. The rest of your order is not affected.', 'and it was true');
+select results_eq($$select message_snapshot from notifications where order_id = pg_temp.o('missing')$$,
+  array['Shop A is out of the 2 Milk you ordered. It will be left out and your order total is now $5.'], 'the agreed message, and only that one');
+select is(pg_temp.accepted('missing') || ' ' || pg_temp.state('missing'), 'Milk 0,Bread 1,Soap 1 open:accepted,accepted:true', 'the driver search starts at once');
+select is((select count(*)::int from customer_confirmations where order_id = pg_temp.o('missing')), 0, 'there is no confirmation');
+select throws_ok($$select pg_temp.answer('missing', false)$$, 'P0001', 'this order is not awaiting a confirmation', 'so nothing to answer');
+select is((select count(*)::int from order_events where order_id = pg_temp.o('missing') and event_type = 'slice_partially_accepted'), 1, 'the shop''s answer is on record');
+select pg_temp.place('two missing', array[1, 2, 6]);
+select pg_temp.amend('two missing', pg_temp.partial('two missing', 1, 0), pg_temp.partial('two missing', 6, 0));
+select is((select array_agg(message_snapshot order by message_snapshot) from notifications where order_id = pg_temp.o('two missing')),
+  array['Shop A is out of the 1 Goat Milk you ordered. It will be left out and your order total is now $3.',
+        'Shop A is out of the 2 Milk you ordered. It will be left out and your order total is now $3.'], 'one message per missing item, with the same total');
+
+-- One item missing, another in part: the question is only about the second
+select pg_temp.place('mixed', array[1, 2, 6]);
+select is(pg_temp.amend('mixed', pg_temp.partial('mixed', 1, 1), pg_temp.partial('mixed', 6, 0)), 'awaiting_customer_confirmation', 'a partial quantity does need an answer');
+select is(pg_temp.message('mixed', 'item_left_out'), 'Shop A is out of the 1 Goat Milk you ordered. It will be left out and your order total is now $5.50.', 'the missing item has its own message');
+select matches(pg_temp.message('mixed', 'item_partially_accepted'), '^Shop A can supply 1 of the 2 Milk [^|]*$', 'and is not reported as 0 of 1');
+select matches(pg_temp.message('mixed', 'confirmation_requested'), 'total will be \$5\.50\. .* total will be \$3\. ', 'the question starts from the same total');
+select pg_temp.answer('mixed', false);
+select is((select count(*)::int from notifications where order_id = pg_temp.o('mixed') and event_type = 'item_left_out'), 1, 'declining does not report the Milk as missing');
 
 -- A replacement at the same price is not "either way": a decline drops the line
 select pg_temp.place('same price', array[1, 2]);
