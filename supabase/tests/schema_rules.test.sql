@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(5);
+select plan(7);
 
 select is((select count(*)::int from pg_class where relnamespace = 'public'::regnamespace and relkind = 'r'), 24, '24 tables');
 select is_empty($$select relname from pg_class
@@ -21,6 +21,15 @@ select set_eq($$select tgrelid::regclass::text from pg_trigger where tgname = 'f
   array['order_events', 'substitutions', 'handover_confirmations', 'deliveries', 'claims', 'notifications',
         'payment_attempts', 'refund_attempts', 'stripe_events', 'ledger_entries'],
   'all ten event tables are append-only');
+
+-- Adding a function clients may call means adding it here on purpose.
+select set_eq($$select p.proname::text from pg_proc p
+  where p.pronamespace = 'public'::regnamespace and has_function_privilege('authenticated', p.oid, 'EXECUTE')$$,
+  array['get_my_shop', 'get_my_deliveries', 'get_my_delivery_items', 'get_claims_on_my_deliveries', 'place_order'],
+  'clients can call only these functions');
+select is_empty($$select p.proname from pg_proc p
+  where p.pronamespace = 'public'::regnamespace and has_function_privilege('anon', p.oid, 'EXECUTE')$$,
+  'anon can call no function');
 
 select * from finish();
 rollback;
