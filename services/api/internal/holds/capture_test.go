@@ -225,3 +225,25 @@ func TestRefunds(t *testing.T) {
 		})
 	}
 }
+
+func TestUnansweredRefundIsReportedOnce(t *testing.T) {
+	f := newFixture(t)
+	f.stripe.status = "requires_capture"
+	f.onItsWay("pi_a", 800)
+	f.timer.pass(context.Background())
+	f.deadlinePassed("pi_a")
+	f.exec("select expire_deliveries()")
+	f.exec(`insert into refund_attempts (refund_id, event_type, idempotency_key, created_at)
+		select r.id, 'started', 'refund-' || r.id || '-attempt-1', now() - interval '24 hours'
+		from refunds r join payments p on p.id = r.payment_id where p.stripe_payment_intent_id = 'pi_a'`)
+
+	for range 3 {
+		f.timer.pass(context.Background())
+	}
+	if len(f.stripe.refunds) != 0 {
+		t.Errorf("sent again: %q", f.stripe.refunds)
+	}
+	f.want("messages", `select count(*) || ' ' || min(message_snapshot) from notifications n
+		join payments p on p.order_id = n.order_id where p.stripe_payment_intent_id = 'pi_a' and n.event_type = 'refund_unanswered'`,
+		"1 We are still checking your $8 refund with our payment provider. You do not need to do anything; support will contact you.")
+}

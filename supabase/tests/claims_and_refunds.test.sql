@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(60);
+select plan(63);
 
 -- a: customer. d, e: drivers. 1, 2: members of shops A and B.
 create function pg_temp.u(c text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-00000000000' || c)::uuid $$;
@@ -237,6 +237,11 @@ select is((select count(*)::int from notifications where order_id = pg_temp.o('q
 insert into refund_attempts (refund_id, event_type, idempotency_key, created_at) values (pg_temp.refund('quiet'), 'started', pg_temp.rkey('quiet', 2), now() - interval '24 hours');
 select is_empty($$select 1 from list_pending_refunds() l where l.refund_id = pg_temp.refund('quiet')$$, 'a key Stripe may have forgotten is not used again');
 select is(pg_temp.support('quiet'), 'no_answer 200 pi_test_quiet lost_or_stolen_card', 'and support finds that one too');
+select results_eq($$select refund_id from notify_unanswered_refunds() where refund_id in (select r.id from refunds r join payments p on p.id = r.payment_id join t on t.id = p.order_id)$$,
+  $$select pg_temp.refund('quiet')$$, 'its customer is told, and nobody else''s');
+select is_empty($$select refund_id from notify_unanswered_refunds() where refund_id = pg_temp.refund('quiet')$$, 'once, however often the timer runs');
+select is(pg_temp.message('quiet', 'refund_unanswered'),
+  'We are still checking your $2 refund with our payment provider. You do not need to do anything; support will contact you.', 'the agreed message');
 select pg_temp.result('quiet', 2, null, 'failed');
 select is(pg_temp.message('quiet', 'refund_failed') || ' / ' || pg_temp.support('quiet'),
   'Your $2 refund failed again. Support will contact you. / failed_twice 200 pi_test_quiet lost_or_stolen_card', 'two refusals reach the customer and support, without a success before them');
@@ -271,7 +276,7 @@ select throws_ok($$insert into refunds (payment_id, amount_cents) select id, 1 f
 
 select is((select count(*)::int from (select idempotency_key from ledger_entries group by 1 having sum(amount_cents) <> 0) x), 0, 'every movement sums to zero');
 select ok(bool_and(has_function_privilege('service_role', f, 'EXECUTE')) and not bool_or(has_function_privilege('authenticated', f, 'EXECUTE')), 'only the backend decides and refunds')
-from unnest(array['public.decide_claim(uuid, boolean, text, uuid)', 'public.list_pending_refunds()', 'public.list_refunds_needing_support()', 'public.start_refund(uuid)',
+from unnest(array['public.decide_claim(uuid, boolean, text, uuid)', 'public.list_pending_refunds()', 'public.list_refunds_needing_support()', 'public.notify_unanswered_refunds()', 'public.start_refund(uuid)',
                   'public.record_refund_result(uuid, text, text, text, text)', 'public.record_refund_event(text, text, text)']) f;
 select * from finish();
 rollback;

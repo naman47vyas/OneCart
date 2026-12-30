@@ -56,6 +56,7 @@ func (t *Timer) pass(ctx context.Context) {
 	t.releaseHolds(ctx)
 	t.captureAll(ctx)
 	t.refundAll(ctx)
+	t.expire(ctx, "notify_unanswered_refunds")
 }
 
 func (t *Timer) releaseHolds(ctx context.Context) {
