@@ -27,6 +27,14 @@ I tested partial capture on the test account. Authorized 1000($10, stripe has am
 
 A second capture is refused ("the remainder of the authorized amount has been released"). So one partial capture charges exactly the delivered value and leaves nothing to refund for rejected or non-handed-over slices. Rejections and timeouts cost the customer nothing — they are released, not refunded.
 
+Some cards need the customer to approve the payment with their bank first (3DS). The hold is only placed after that approval:
+
+- Confirming such a card gives us `requires_action`. We record nothing on the order. The pay endpoint returns `{status: "requires_action", client_secret}` and the customer's app uses the secret to show the bank's challenge.
+- Customer completes the challenge: Stripe places the hold and sends `payment_intent.amount_capturable_updated`. That webhook opens the order, exactly as for a card without 3DS. It does not care which path placed the hold.
+- Customer abandons the challenge: nothing happens until the 30 minute payment deadline, then the order and its PaymentIntent are cancelled. The customer is told that payment was not completed and can start a new checkout.
+- Customer leaves the challenge and submits another card before the deadline: the unfinished attempt is closed as abandoned and the same PaymentIntent is confirmed with the new card. If the old challenge completed in the meantime, the hold already exists, so the new card is not used.
+- Challenge fails: Stripe sends `payment_intent.payment_failed`. We record the decline and the order stays awaiting payment, so the customer can retry with the same card or another one.
+
 Costs and Compromise: 
 
 The customer and the shops has to wait for the slowest one to get a release and recieve payment respectively. This is a customer experience problem. 
@@ -96,6 +104,8 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 
 ### Other decisions: 
 
+- Customers are charged in USD.
+
 - RLS is the security boundary, not API checks: assume a valid JWT and known table names, since only RLS lives inside the database.
 
 - Put WITH CHECK on every UPDATE policy so a user can't reassign user_id or shop_id.
@@ -132,6 +142,18 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 
 - Delivery proof is a timestamp, a geolocation, and a photo or signature. If a customer says an order never arrived, the platform decides on that evidence. The customer is refunded when delivery proof is disputed or absent, never automatically on a delivered record, and the platform absorbs the loss. The shop is owed the same either way.
 
+
+### Decided while building
+
+- When the payment is taken the customer is told: "Your payment of $8 was taken. Thank you."
+
+- If the card hold expires before we could take the payment, the platform bears what the shops are owed. An order still on its way is cancelled: "Your payment hold expired, so your order was cancelled. You have not been charged." An order already delivered stays delivered, and the customer gets the final message in the table below.
+
+- If a driver gives up with goods on board after the customer was charged, the customer is refunded in full, the shops stay owed, and the platform bears it.
+
+- Recording a delivery answers `delivered`, `delivered_without_code`, `wrong_code` or `code_locked`. A wrong code is an answer and not an error, because an error would roll back the count of wrong guesses. After five wrong codes only proof alone can deliver the order.
+
+- A claim can be opened at any time after delivery. This is provisional: there is no time window yet. It cannot be opened once the door code confirmed the receipt.
 
 ## When things go wrong
 
@@ -207,7 +229,12 @@ Tests assert that every failure case produces the customer message from the tabl
 
 - **Driver takes goods, never confirms**: shop owed zero; defended (pay only what's provable), but not closed.
 - **Capture fails after handover**: the platform can lose the whole order amount (see decision 1). Accepted, not solved.
-- **Authorization expiry**: holds last ~7 days, not two weeks; store `capture_before` and reconcile before it, and keep the handover deadline shorter than this window.
+- **Authorization expiry**: holds last ~7 days, not two weeks; store `capture_before` and reconcile before it, and keep the handover deadline shorter than this window. When a hold expires, Stripe cancels the PaymentIntent: its status becomes `canceled`, with `expired` as the reason. `expired` is not a status of its own, so `canceled` is how we know a hold is gone.
 - **Refunds that fail after being reported**: a refund can still fail after Stripe reports it as succeeded, so a customer may be told it's complete and then corrected.
 - **Customer can't be reached or refuses the goods**: not decided. The rules here only cover the driver failing to deliver, not the customer failing to receive.
 - **Human review**: a handover the shop never accepted, a repeated handover, or a quantity above what the shop accepted needs a person to look at it, so these should go to customer support. Not decided: whether this is built in this version, and what happens to the slice's money during a review.
+- **Claims have no time window**: see above, provisional.
+- **No growing delay between retries**: a capture, refund or cancellation that keeps failing is tried again on every pass of the timer.
+- **A refund without any answer from Stripe for 23 hours**: it is not sent again, because Stripe forgets keys after 24 hours and a second request could pay out twice. A person has to look at it, and the customer is told once: "We are still checking your $8 refund with our payment provider. You do not need to do anything; support will contact you."
+- **Refunds left to support**: a refund that failed twice, or got no answer for 23 hours, shows up in `select * from list_refunds_needing_support();` with the customer, the amount and the PaymentIntent. Someone has to run it. Support cannot mark a refund as settled by hand yet, so the list only grows.
+- **Not tested end to end**: webhooks delivered by Stripe itself, and a 3DS challenge completed in a browser.

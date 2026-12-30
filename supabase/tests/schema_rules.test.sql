@@ -25,7 +25,10 @@ select set_eq($$select tgrelid::regclass::text from pg_trigger where tgname = 'f
 -- Adding a function clients may call means adding it here on purpose.
 select set_eq($$select p.proname::text from pg_proc p
   where p.pronamespace = 'public'::regnamespace and has_function_privilege('authenticated', p.oid, 'EXECUTE')$$,
-  array['get_my_shop', 'get_my_deliveries', 'get_my_delivery_items', 'get_claims_on_my_deliveries', 'place_order'],
+  array['get_my_shop', 'get_my_deliveries', 'get_my_delivery_items', 'get_claims_on_my_deliveries', 'place_order',
+        'respond_to_slice', 'amend_slice', 'answer_confirmation',
+        'get_available_orders', 'claim_delivery', 'mark_shop_handover', 'mark_driver_received',
+        'drop_out_delivery', 'get_my_order', 'record_delivery', 'record_failed_delivery', 'open_claim'],
   'clients can call only these functions');
 select is_empty($$select p.proname from pg_proc p
   where p.pronamespace = 'public'::regnamespace and has_function_privilege('anon', p.oid, 'EXECUTE')$$,
