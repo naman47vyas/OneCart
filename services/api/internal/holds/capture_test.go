@@ -18,7 +18,8 @@ func (f *fakeStripe) CapturePaymentIntent(_ context.Context, piID string, amount
 	return "succeeded", f.capture(piID)
 }
 
-// onItsWay adds an order that is out for delivery with cents worth of goods.
+// onItsWay adds an order that is out for delivery with cents worth of goods. Free goods
+// leave nothing in the ledger.
 func (f *fixture) onItsWay(piID string, cents int) {
 	f.t.Helper()
 	f.order("open", piID, "1 minute")
@@ -32,7 +33,7 @@ func (f *fixture) onItsWay(piID string, cents int) {
 		select s.order_id, s.id, case account when 'shop_payable' then s.shop_id end, 'handover', account, sign * $2::int, 'slice-' || s.id || '-handover'
 		from order_slices s join payments p on p.order_id = s.order_id
 		cross join (values ('shop_payable', -1), ('order_clearing', 1)) x (account, sign)
-		where p.stripe_payment_intent_id = $1`, piID, cents)
+		where p.stripe_payment_intent_id = $1 and $2::int > 0`, piID, cents)
 }
 
 func (f *fixture) wantCaptures(want ...string) {
@@ -84,6 +85,21 @@ func TestCaptureInOnePass(t *testing.T) {
 	f.wantLedger("pi_bad", "shop_payable -500, stripe_cash 500")
 	f.timer.pass(context.Background())
 	f.wantCaptures("pi_bad 500 capture-2") // nothing left to do
+}
+
+func TestNothingToChargeReleasesTheHold(t *testing.T) {
+	f := newFixture(t)
+	f.stripe.status = "requires_capture"
+	f.onItsWay("pi_free", 0)
+	f.onItsWay("pi_paid", 800)
+	f.timer.pass(context.Background())
+	f.wantCalls("pi_free cancel-1")
+	f.wantPayment("pi_free", "canceled")
+	f.wantCaptures("pi_paid 800 capture-1")
+	f.wantPayment("pi_paid", "succeeded")
+
+	f.timer.pass(context.Background())
+	f.wantCalls("pi_free cancel-1") // once
 }
 
 func TestUnknownCaptureKeepsItsKey(t *testing.T) {

@@ -2,7 +2,7 @@
 begin;
 create extension if not exists pgtap with schema extensions;
 set local search_path = public, extensions;
-select plan(45);
+select plan(49);
 
 -- a: customer. d, e: drivers. 1, 2: members of shops A and B.
 create function pg_temp.u(c text) returns uuid language sql as $$ select ('00000000-0000-0000-0000-00000000000' || c)::uuid $$;
@@ -200,6 +200,18 @@ select is((select count(*)::int from (select idempotency_key from ledger_entries
 select ok(bool_and(has_function_privilege('service_role', f, 'EXECUTE')) and not bool_or(has_function_privilege('authenticated', f, 'EXECUTE')), 'only the backend can take money')
 from unnest(array['public.orders_awaiting_capture()', 'public.start_capture(uuid)', 'public.record_capture_succeeded(text, integer)',
                   'public.record_capture_failed(text, text)', 'public.settle_expired_hold(uuid)']) f;
+
+-- Only free goods were handed over: there is nothing to charge, so the hold goes back
+-- at once instead of staying on the card until it expires.
+insert into products (id, shop_id, name, price_cents) values (pg_temp.p(5), '10000000-0000-0000-0000-000000000001', 'Sample', 0);
+select pg_temp.place('free', array[1, 5]), pg_temp.accept('free'), pg_temp.claim('free', 'e');
+select pg_temp.confirm('shop', '1', 'free', 1, '{"1": 0, "5": 1}'), pg_temp.confirm('driver', 'e', 'free', 1, '{"1": 0, "5": 1}');
+select is(pg_temp.state('free'), 'out_for_delivery:handed_over:active', 'free goods are still delivered');
+select is((select count(*)::int from list_unreleased_holds() where order_id = pg_temp.o('free')), 1, 'with nothing to charge the hold is released');
+update orders set status = 'delivered' where id = pg_temp.o('free');
+select is((select count(*)::int from list_unreleased_holds() where order_id = pg_temp.o('free')), 1, 'also if it was delivered first');
+select is((select count(*)::int from list_unreleased_holds() l join orders o on o.id = l.order_id
+           where o.status in ('out_for_delivery', 'delivered') and capture_amount_cents(o.id) > 0), 0, 'never a hold that is still to be captured');
 
 select * from finish();
 rollback;
