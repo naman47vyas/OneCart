@@ -170,6 +170,20 @@ func applyEvent(ctx context.Context, tx pgx.Tx, event stripeapi.Event, state pay
 			return false, fmt.Errorf("record cancellation: %w", err)
 		}
 		return false, nil
+
+	case stripeapi.EventRefundUpdated, stripeapi.EventRefundFailed:
+		var applied bool
+		err := tx.QueryRow(ctx, "select public.record_refund_event($1, $2, $3)",
+			event.ObjectID, event.Status, event.ErrorCode).Scan(&applied)
+		if err != nil {
+			return false, fmt.Errorf("record refund: %w", err)
+		}
+		if !applied {
+			// Not ours, replaced by a newer attempt, or nothing new. If it only
+			// overtook the answer to our request, it is applied with that answer.
+			slog.Info("refund event stored only", "event_id", event.ID, "object_id", event.ObjectID, "status", event.Status)
+		}
+		return false, nil
 	}
 	return false, nil
 }

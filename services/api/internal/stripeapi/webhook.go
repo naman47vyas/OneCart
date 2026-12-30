@@ -14,6 +14,8 @@ const (
 	EventHoldPlaced      = "payment_intent.amount_capturable_updated"
 	EventPaymentFailed   = "payment_intent.payment_failed"
 	EventPaymentCanceled = "payment_intent.canceled"
+	EventRefundUpdated   = "refund.updated"
+	EventRefundFailed    = "refund.failed"
 )
 
 // PaymentIntent statuses the service checks for.
@@ -30,12 +32,14 @@ type Event struct {
 	ID         string
 	Type       string
 	OccurredAt time.Time
-	// The PaymentIntent's ID, for payment_intent events.
+	// The PaymentIntent's or refund's ID.
 	ObjectID string
+	// The object's status when the event was made.
+	Status string
 	// The key of the API request that caused the event. Not ours if the
 	// customer's app made that request, and empty if no request did.
 	IdempotencyKey string
-	// Why the payment failed, for EventPaymentFailed.
+	// Why the payment or refund failed.
 	ErrorCode     string
 	DeclineReason string
 }
@@ -61,6 +65,8 @@ func ParseEvent(body []byte, signatureHeader, secret string) (Event, error) {
 
 	var object struct {
 		ID               string `json:"id"`
+		Status           string `json:"status"`
+		FailureReason    string `json:"failure_reason"`
 		LastPaymentError struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
@@ -70,7 +76,11 @@ func ParseEvent(body []byte, signatureHeader, secret string) (Event, error) {
 		return Event{}, fmt.Errorf("read event %s: %w", event.ID, err)
 	}
 	event.ObjectID = object.ID
+	event.Status = object.Status
 	event.ErrorCode = object.LastPaymentError.Code
+	if object.FailureReason != "" {
+		event.ErrorCode = object.FailureReason
+	}
 	event.DeclineReason = object.LastPaymentError.Message
 	return event, nil
 }

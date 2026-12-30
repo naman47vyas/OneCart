@@ -20,12 +20,13 @@ type database interface {
 type timerStripe interface {
 	stripeClient
 	CapturePaymentIntent(ctx context.Context, piID string, amountCents int64, idempotencyKey string) (status string, err error)
+	RefundPaymentIntent(ctx context.Context, piID string, amountCents int64, idempotencyKey, reason string) (refundID, status string, err error)
 }
 
 // Timer cancels unpaid orders at their deadline, times out shops and customers that
 // did not respond, cancels orders no driver claimed, ends handovers that did not
 // happen in time, releases holds that are still waiting to be released, and takes the
-// money for orders that are on their way.
+// money for orders that are on their way, and sends refunds.
 type Timer struct {
 	db       database
 	stripe   timerStripe
@@ -54,6 +55,7 @@ func (t *Timer) Run(ctx context.Context) {
 func (t *Timer) pass(ctx context.Context) {
 	t.releaseHolds(ctx)
 	t.captureAll(ctx)
+	t.refundAll(ctx)
 }
 
 func (t *Timer) releaseHolds(ctx context.Context) {

@@ -210,6 +210,6 @@ select is(pg_temp.refunds('crossed'), 'pending 1000', 'a charge that went throug
 select is((select count(*)::int from (select idempotency_key from ledger_entries group by 1 having sum(amount_cents) <> 0) x), 0, 'every movement sums to zero');
 select ok(has_function_privilege('service_role', 'public.expire_deliveries()', 'EXECUTE') and not has_function_privilege('authenticated', 'public.expire_deliveries()', 'EXECUTE')
   and not bool_or(has_function_privilege('authenticated', f, 'EXECUTE')), 'the job and the helpers are not for clients')
-from unnest(array['public.create_refund(uuid, integer, uuid)', 'public.fail_delivery(uuid, uuid, text, uuid)', 'public.lock_my_delivery(uuid)', 'public.refund_ended_order(uuid)']) f;
+from unnest(array['public.create_refund(uuid, integer, uuid, uuid, uuid)', 'public.fail_delivery(uuid, uuid, text, uuid)', 'public.lock_my_delivery(uuid)', 'public.refund_ended_order(uuid)']) f;
 select * from finish();
 rollback;

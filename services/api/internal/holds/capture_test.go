@@ -151,6 +151,7 @@ func (f *fixture) deadlinePassed(piID string) {
 func TestMissedDelivery(t *testing.T) {
 	f := newFixture(t)
 	f.stripe.status = "requires_capture"
+	f.stripe.refund = func() (string, string, error) { return "re_1", "pending", nil }
 	f.onItsWay("pi_paid", 800)
 	f.timer.pass(context.Background())
 	f.onItsWay("pi_unpaid", 500)
@@ -164,4 +165,63 @@ func TestMissedDelivery(t *testing.T) {
 	f.wantCaptures("pi_paid 800 capture-1") // the other one is not charged any more
 	f.wantCalls("pi_unpaid cancel-1")
 	f.wantLedger("pi_unpaid", "platform_loss 500, shop_payable -500")
+}
+
+func (f *fakeStripe) RefundPaymentIntent(_ context.Context, piID string, amountCents int64, key, _ string) (string, string, error) {
+	f.refunds = append(f.refunds, piID+" "+strconv.FormatInt(amountCents, 10)+" "+key[len("refund-")+36+1:])
+	if f.refund == nil {
+		return "re_1", "succeeded", nil
+	}
+	return f.refund()
+}
+
+func TestRefunds(t *testing.T) {
+	type answer struct {
+		id, status string
+		err        error
+	}
+	refused := answer{err: &stripe.Error{HTTPStatusCode: 400, Type: stripe.ErrorTypeInvalidRequest, Code: "charge_disputed"}}
+	tests := []struct {
+		name         string
+		answers      []answer // one per pass
+		wantKeys     []string
+		wantStatus   string
+		wantAttempts string
+	}{
+		{"succeeds", []answer{{"re_1", "succeeded", nil}}, []string{"attempt-1"}, "succeeded", "started,succeeded"},
+		{"refused, then succeeds", []answer{refused, {"re_2", "succeeded", nil}}, []string{"attempt-1", "attempt-2"}, "succeeded", "started,failed,started,succeeded"},
+		{"refused twice, left to support", []answer{refused, refused}, []string{"attempt-1", "attempt-2"}, "failed", "started,failed,started,failed"},
+		{"no answer, then succeeds", []answer{{err: errors.New("timeout")}, {"re_1", "succeeded", nil}}, []string{"attempt-1", "attempt-1"}, "succeeded", "started,succeeded"},
+		{"Stripe takes its time", []answer{{"re_1", "pending", nil}}, []string{"attempt-1"}, "pending", "started,pending"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.stripe.status = "requires_capture"
+			f.onItsWay("pi_a", 800)
+			f.timer.pass(context.Background())
+			f.deadlinePassed("pi_a")
+			f.stripe.refund = func() (string, string, error) {
+				a := tt.answers[len(f.stripe.refunds)-1]
+				return a.id, a.status, a.err
+			}
+			for range len(tt.answers) + 2 { // two more passes must not send anything
+				f.timer.pass(context.Background())
+			}
+			if len(f.stripe.refunds) != len(tt.wantKeys) {
+				t.Fatalf("refunds sent: %q, want %q", f.stripe.refunds, tt.wantKeys)
+			}
+			for i, key := range tt.wantKeys {
+				if want := "pi_a 800 " + key; f.stripe.refunds[i] != want {
+					t.Errorf("refund %d: got %q, want %q", i+1, f.stripe.refunds[i], want)
+				}
+			}
+			f.want("refund", "select r.status from refunds r join payments p on p.id = r.payment_id where p.stripe_payment_intent_id = 'pi_a'", tt.wantStatus)
+			f.want("attempts", `select string_agg(a.event_type, ',' order by a.id) from refund_attempts a join refunds r on r.id = a.refund_id
+				join payments p on p.id = r.payment_id where p.stripe_payment_intent_id = 'pi_a'`, tt.wantAttempts)
+			if tt.wantStatus == "succeeded" {
+				f.wantLedger("pi_a", "platform_loss 800, shop_payable -800")
+			}
+		})
+	}
 }

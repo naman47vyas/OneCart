@@ -1,5 +1,11 @@
 -- The end of an order: delivered with proof, or failed for good.
 
+-- A driver who gives up after the customer was charged is a third cause for a refund.
+alter table public.refunds
+  add column dropout_assignment_id uuid unique references public.driver_assignments (id),
+  drop constraint refunds_check,
+  add constraint refunds_one_cause check (num_nonnulls(delivery_id, claim_id, dropout_assignment_id) = 1);
+
 -- As before, and now also makes the door code. The customer reads it from order_otps
 -- and gives it to the driver at the door.
 create or replace function public.record_authorization_succeeded(
@@ -74,7 +80,8 @@ $$;
 -- Pays back what is left of the charge, at most p_amount_cents. Nothing charged, or
 -- nothing left: no refund. The payment stays locked, so refunds made at the same time
 -- cannot add up to more than was captured. Returns the refund's ID, or null.
-create function public.create_refund(p_order_id uuid, p_amount_cents integer, p_delivery_id uuid)
+create function public.create_refund(p_order_id uuid, p_amount_cents integer, p_delivery_id uuid default null,
+                                     p_claim_id uuid default null, p_dropout_assignment_id uuid default null)
 returns uuid
 language plpgsql
 security definer
@@ -92,8 +99,8 @@ begin
   if v_amount <= 0 then
     return null;
   end if;
-  insert into public.refunds (payment_id, delivery_id, amount_cents)
-  values (v_payment.id, p_delivery_id, v_amount)
+  insert into public.refunds (payment_id, delivery_id, claim_id, dropout_assignment_id, amount_cents)
+  values (v_payment.id, p_delivery_id, p_claim_id, p_dropout_assignment_id, v_amount)
   returning id into v_id;
   return v_id;
 end;
@@ -107,8 +114,18 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_delivery_id uuid;
+  v_delivery_id   uuid;
+  v_assignment_id uuid;
 begin
+  select a.id into v_assignment_id
+  from public.driver_assignments a join public.orders o on o.id = a.order_id
+  where o.id = p_order_id and o.status = 'cancelled' and a.status = 'dropped_out'
+  order by a.ended_at desc, a.created_at desc limit 1;
+  if found then
+    perform public.create_refund(p_order_id, (select p.captured_cents from public.payments p where p.order_id = p_order_id),
+                                 p_dropout_assignment_id => v_assignment_id);
+    return;
+  end if;
   select d.id into v_delivery_id
   from public.deliveries d join public.orders o on o.id = d.order_id
   where o.id = p_order_id and o.status = 'delivery_failed'
@@ -302,7 +319,7 @@ end;
 $$;
 
 revoke execute on function
-  public.create_refund(uuid, integer, uuid),
+  public.create_refund(uuid, integer, uuid, uuid, uuid),
   public.refund_ended_order(uuid),
   public.fail_delivery(uuid, uuid, text, uuid),
   public.lock_my_delivery(uuid),

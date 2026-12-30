@@ -366,3 +366,37 @@ func TestWebhookStoresOtherEvents(t *testing.T) {
 	f.wantStored("evt_1", "1")
 	f.wantOrder("awaiting_payment")
 }
+
+func TestWebhookRefunds(t *testing.T) {
+	const status = "select r.status from refunds r join payments p on p.id = r.payment_id where p.stripe_payment_intent_id = 'pi_test'"
+	f := newFixture(t)
+	refund := func(eventID, eventType, refundID, status string, wantCode int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"id":%q,"object":"event","created":1790000000,"type":%q,
+			"data":{"object":{"id":%q,"object":"refund","status":%q,"failure_reason":"expired_or_canceled_card"}}}`, eventID, eventType, refundID, status)
+		signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: []byte(body), Secret: testSecret})
+		f.deliver(body, signed.Header, wantCode)
+	}
+	// $10 paid, and a refund that Stripe is working on.
+	f.send("evt_1", hold, "pi_test", "", 200)
+	f.exec("update payments set status = 'succeeded', captured_cents = 1000 where stripe_payment_intent_id = 'pi_test'")
+	f.exec("insert into auth.users (id, email) values ($1, 'driver')", f.orderID)
+	f.exec("insert into drivers (user_id, display_name) values ($1, 'D')", f.orderID)
+	f.exec("insert into driver_assignments (order_id, driver_id, driver_name_snapshot, status, ended_at) values ($1, $1, 'D', 'dropped_out', now())", f.orderID)
+	f.exec("select create_refund($1, 1000, p_dropout_assignment_id => (select id from driver_assignments where order_id = $1))", f.orderID)
+	f.exec(`select record_refund_result(r.id, s.refund_key, 're_ours', 'pending', null)
+		from refunds r join payments p on p.id = r.payment_id, start_refund(r.id) s where p.order_id = $1`, f.orderID)
+
+	refund("evt_2", "refund.updated", "re_other", "succeeded", 200)
+	f.wantStored("evt_2", "1")
+	f.want("refund", status, "pending")
+	refund("evt_3", "refund.updated", "re_ours", "succeeded", 200)
+	f.want("refund", status, "succeeded")
+	refund("evt_4", "refund.failed", "re_ours", "failed", 200)
+	f.want("refund", status, "failed")
+	f.want("reason", "select stripe_error_code from refund_attempts where event_type = 'failed' and stripe_refund_id = 're_ours'", "expired_or_canceled_card")
+	refund("evt_5", "refund.updated", "re_ours", "succeeded", 200) // an old one, late
+	f.want("refund", status, "failed")
+	refund("evt_6", "refund.updated", "re_ours", "exploded", 200) // unknown: kept, and logged as permanent
+	f.wantStored("evt_6", "1")
+}

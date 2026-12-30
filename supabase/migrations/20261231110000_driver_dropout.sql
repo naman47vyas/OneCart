@@ -15,7 +15,7 @@ $$;
 -- platform bears it. What was not collected waits up to 15 minutes for another driver,
 -- with the handover deadline paused. With nothing left to collect the order is
 -- cancelled at once.
--- NOT BUILT YET: the refund, if the customer was already charged. Nothing captures yet.
+-- A customer who was already charged is refunded in full.
 create function public.drop_out_delivery(p_order_id uuid) returns void
 language plpgsql
 security definer
@@ -67,6 +67,8 @@ begin
     values (v_order.customer_id, p_order_id, 'goods_lost',
             v_assignment.driver_name_snapshot || ' was unable to complete your delivery. Your order is cancelled and you will not be charged. If a charge was already taken, it will be refunded in full.',
             'order-' || p_order_id || '-goods-lost');
+    perform public.create_refund(p_order_id, (select p.captured_cents from public.payments p where p.order_id = p_order_id),
+                                 p_dropout_assignment_id => v_assignment.id);
     return;
   end if;
 

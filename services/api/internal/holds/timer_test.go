@@ -21,6 +21,9 @@ type fakeStripe struct {
 
 	captures []string // "<PaymentIntent> <cents> <attempt>"
 	capture  func(piID string) error
+
+	refunds []string // "<PaymentIntent> <cents> <attempt>"
+	refund  func() (id, status string, err error)
 }
 
 func (f *fakeStripe) RetrievePaymentIntent(context.Context, string) (string, int64, time.Time, error) {
@@ -64,6 +67,7 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{t, tx, stripe, NewTimer(tx, stripe, time.Millisecond), uuid.NewString()}
 	// Orders already in this database must not show up in the results.
 	f.exec("update payments set status = 'canceled' where captured_cents = 0")
+	f.exec("update refunds set status = 'canceled'")
 	f.exec("update orders set payment_deadline = now() + interval '1 day' where status = 'awaiting_payment'")
 	f.exec("update order_slices set response_deadline = now() + interval '1 day' where status = 'pending'")
 	f.exec("update orders set replacement_deadline = now() + interval '1 day' where status = 'open' and replacement_deadline is not null")
