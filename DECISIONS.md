@@ -217,7 +217,7 @@ Tests assert that every failure case produces the customer message from the tabl
 
 - **Driver takes goods, never confirms**: shop owed zero; defended (pay only what's provable), but not closed.
 - **Capture fails after handover**: the platform can lose the whole order amount (see decision 1). Accepted, not solved.
-- **Authorization expiry**: holds last ~7 days, not two weeks; store `capture_before` and reconcile before it, and keep the handover deadline shorter than this window.
+- **Authorization expiry**: holds last ~7 days, not two weeks; store `capture_before` and reconcile before it, and keep the handover deadline shorter than this window. When a hold expires, Stripe cancels the PaymentIntent: its status becomes `canceled`, with `expired` as the reason. `expired` is not a status of its own, so `canceled` is how we know a hold is gone.
 - **Refunds that fail after being reported**: a refund can still fail after Stripe reports it as succeeded, so a customer may be told it's complete and then corrected.
 - **Customer can't be reached or refuses the goods**: not decided. The rules here only cover the driver failing to deliver, not the customer failing to receive.
 - **Human review**: a handover the shop never accepted, a repeated handover, or a quantity above what the shop accepted needs a person to look at it, so these should go to customer support. Not decided: whether this is built in this version, and what happens to the slice's money during a review.
