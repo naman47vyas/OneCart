@@ -1,0 +1,138 @@
+package holds
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stripe/stripe-go/v87"
+)
+
+func (f *fakeStripe) CapturePaymentIntent(_ context.Context, piID string, amountCents int64, key string) (string, error) {
+	f.captures = append(f.captures, piID+" "+strconv.FormatInt(amountCents, 10)+" "+key[len("order-")+36+1:])
+	if f.capture == nil {
+		return "succeeded", nil
+	}
+	return "succeeded", f.capture(piID)
+}
+
+// onItsWay adds an order that is out for delivery with cents worth of goods.
+func (f *fixture) onItsWay(piID string, cents int) {
+	f.t.Helper()
+	f.order("open", piID, "1 minute")
+	shop := uuid.NewString()
+	f.exec("insert into shops (id, name, pickup_address) values ($1, 'Shop A', 'x')", shop)
+	f.exec(`update orders set status = 'out_for_delivery', delivery_deadline = now() + interval '2 hours'
+		where id = (select order_id from payments where stripe_payment_intent_id = $1)`, piID)
+	f.exec(`insert into order_slices (order_id, shop_id, shop_name_snapshot, pickup_address_snapshot, response_deadline, status)
+		select order_id, $2, 'Shop A', 'x', now(), 'handed_over' from payments where stripe_payment_intent_id = $1`, piID, shop)
+	f.exec(`insert into ledger_entries (order_id, slice_id, shop_id, event_type, account, amount_cents, idempotency_key)
+		select s.order_id, s.id, case account when 'shop_payable' then s.shop_id end, 'handover', account, sign * $2::int, 'slice-' || s.id || '-handover'
+		from order_slices s join payments p on p.order_id = s.order_id
+		cross join (values ('shop_payable', -1), ('order_clearing', 1)) x (account, sign)
+		where p.stripe_payment_intent_id = $1`, piID, cents)
+}
+
+func (f *fixture) wantCaptures(want ...string) {
+	f.t.Helper()
+	if len(want) != len(f.stripe.captures) {
+		f.t.Fatalf("captures: got %q, want %q", f.stripe.captures, want)
+	}
+	for i := range want {
+		if f.stripe.captures[i] != want[i] {
+			f.t.Errorf("captures: got %q, want %q", f.stripe.captures, want)
+		}
+	}
+}
+
+func (f *fixture) wantLedger(piID, want string) {
+	f.t.Helper()
+	f.want("ledger", `select string_agg(account || ' ' || total, ', ' order by account) from (
+		select account, sum(amount_cents) as total from ledger_entries l join payments p on p.order_id = l.order_id
+		where p.stripe_payment_intent_id = '`+piID+`' group by account having sum(amount_cents) <> 0) x`, want)
+}
+
+func TestCaptureInOnePass(t *testing.T) {
+	f := newFixture(t)
+	f.stripe.status = "requires_capture"
+	f.onItsWay("pi_good", 800)
+	f.onItsWay("pi_bad", 500)
+	f.onItsWay("pi_late", 300)
+	f.exec("update payments set capture_deadline = now() - interval '1 minute' where stripe_payment_intent_id = 'pi_late'")
+	f.stripe.capture = func(piID string) error {
+		if piID == "pi_bad" {
+			return &stripe.Error{HTTPStatusCode: 402, Type: stripe.ErrorTypeCard, Code: "card_declined"}
+		}
+		return nil
+	}
+	f.timer.pass(context.Background())
+	f.wantPayment("pi_good", "succeeded")
+	f.wantLedger("pi_good", "shop_payable -800, stripe_cash 800")
+	f.wantPayment("pi_bad", "requires_capture")
+	f.wantAttempts("pi_bad", "started,failed")
+	// The hold has run out: released, and the platform pays the shop.
+	f.wantCalls("pi_late cancel-1")
+	f.wantPayment("pi_late", "canceled")
+	f.wantLedger("pi_late", "platform_loss 300, shop_payable -300")
+
+	f.stripe.capture = nil
+	f.stripe.captures = nil
+	f.timer.pass(context.Background())
+	f.wantCaptures("pi_bad 500 capture-2")
+	f.wantLedger("pi_bad", "shop_payable -500, stripe_cash 500")
+	f.timer.pass(context.Background())
+	f.wantCaptures("pi_bad 500 capture-2") // nothing left to do
+}
+
+func TestUnknownCaptureKeepsItsKey(t *testing.T) {
+	for name, err := range map[string]error{
+		"timeout":      errors.New("timeout"),
+		"server error": &stripe.Error{HTTPStatusCode: 500, Type: "api_error"},
+		"rate limit":   &stripe.Error{HTTPStatusCode: 429, Code: "rate_limit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.stripe.status = "requires_capture"
+			f.onItsWay("pi_a", 800)
+			f.stripe.capture = func(string) error { return err }
+			f.timer.pass(context.Background())
+			f.timer.pass(context.Background())
+			f.wantCaptures("pi_a 800 capture-1", "pi_a 800 capture-1")
+
+			// It had gone through after all. Stripe says so, and nothing is sent again.
+			f.stripe.status = "succeeded"
+			f.timer.pass(context.Background())
+			f.wantCaptures("pi_a 800 capture-1", "pi_a 800 capture-1")
+			f.wantPayment("pi_a", "succeeded")
+			f.wantAttempts("pi_a", "started,succeeded")
+		})
+	}
+}
+
+func TestOrderEndsDuringCapture(t *testing.T) {
+	f := newFixture(t)
+	f.stripe.status = "requires_capture"
+	f.onItsWay("pi_a", 800)
+	f.stripe.capture = func(string) error { return errors.New("timeout") }
+	f.timer.pass(context.Background())
+	f.exec("update orders set status = 'cancelled' where id = (select order_id from payments where stripe_payment_intent_id = 'pi_a')")
+
+	f.timer.pass(context.Background())
+	f.wantCaptures("pi_a 800 capture-1") // not captured again
+	f.wantCalls()
+	f.timer.pass(context.Background())
+	f.wantCalls("pi_a cancel-1") // the hold is released instead
+	f.wantPayment("pi_a", "canceled")
+}
+
+func TestHoldGoneAtStripe(t *testing.T) {
+	f := newFixture(t)
+	f.stripe.status = "canceled"
+	f.onItsWay("pi_a", 800)
+	f.timer.pass(context.Background())
+	f.wantCaptures()
+	f.wantPayment("pi_a", "canceled")
+	f.wantLedger("pi_a", "platform_loss 800, shop_payable -800")
+}

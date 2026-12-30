@@ -18,6 +18,9 @@ type fakeStripe struct {
 	status string
 	calls  []string // "<PaymentIntent> <attempt>"
 	cancel func(piID string) error
+
+	captures []string // "<PaymentIntent> <cents> <attempt>"
+	capture  func(piID string) error
 }
 
 func (f *fakeStripe) RetrievePaymentIntent(context.Context, string) (string, int64, time.Time, error) {
@@ -113,7 +116,7 @@ func (f *fixture) wantAttempts(piID, want string) {
 
 func (f *fixture) wantCalls(want ...string) {
 	f.t.Helper()
-	if !reflect.DeepEqual(f.stripe.calls, want) {
+	if len(f.stripe.calls)+len(want) > 0 && !reflect.DeepEqual(f.stripe.calls, want) {
 		f.t.Errorf("cancels: got %q, want %q", f.stripe.calls, want)
 	}
 }

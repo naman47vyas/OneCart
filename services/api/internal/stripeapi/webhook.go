@@ -22,6 +22,7 @@ const (
 	StatusRequiresAction        = "requires_action"
 	StatusRequiresCapture       = "requires_capture"
 	StatusCanceled              = "canceled"
+	StatusSucceeded             = "succeeded"
 )
 
 // Event is the part of a Stripe webhook this service uses.

@@ -16,16 +16,23 @@ type database interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
+// timerStripe is what the timer needs from Stripe on top of releasing holds.
+type timerStripe interface {
+	stripeClient
+	CapturePaymentIntent(ctx context.Context, piID string, amountCents int64, idempotencyKey string) (status string, err error)
+}
+
 // Timer cancels unpaid orders at their deadline, times out shops and customers that
 // did not respond, cancels orders no driver claimed, ends handovers that did not
-// happen in time, and releases holds that are still waiting to be released.
+// happen in time, releases holds that are still waiting to be released, and takes the
+// money for orders that are on their way.
 type Timer struct {
 	db       database
-	stripe   stripeClient
+	stripe   timerStripe
 	interval time.Duration
 }
 
-func NewTimer(db database, stripe stripeClient, interval time.Duration) *Timer {
+func NewTimer(db database, stripe timerStripe, interval time.Duration) *Timer {
 	return &Timer{db: db, stripe: stripe, interval: interval}
 }
 
@@ -45,6 +52,11 @@ func (t *Timer) Run(ctx context.Context) {
 }
 
 func (t *Timer) pass(ctx context.Context) {
+	t.releaseHolds(ctx)
+	t.captureAll(ctx)
+}
+
+func (t *Timer) releaseHolds(ctx context.Context) {
 	// Each PaymentIntent is tried once per pass. The sweep also lists the ones
 	// that just failed; those wait for the next pass.
 	tried := map[string]bool{}

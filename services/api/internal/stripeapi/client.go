@@ -180,6 +180,22 @@ func AnsweredWithError(err error) (code string, answered bool) {
 	return string(se.Type), true
 }
 
+// DefiniteFailure reports whether Stripe refused a call that moves money, so that
+// nothing happened and a new key is safe. After a server error or a rate limit, while
+// the first request is still running, or when the PaymentIntent has moved on, the
+// outcome is unknown and the key has to be kept.
+func DefiniteFailure(err error) (code string, ok bool) {
+	var se *stripe.Error
+	if !errors.As(err, &se) || se.HTTPStatusCode < 400 || se.HTTPStatusCode > 499 ||
+		se.HTTPStatusCode == http.StatusTooManyRequests || IsConflict(err) {
+		return "", false
+	}
+	if se.Code != "" {
+		return string(se.Code), true
+	}
+	return string(se.Type), true
+}
+
 // CancelPaymentIntent releases the hold, if there is one.
 func (c *Client) CancelPaymentIntent(ctx context.Context, piID, idempotencyKey string) error {
 	params := &stripe.PaymentIntentCancelParams{}
