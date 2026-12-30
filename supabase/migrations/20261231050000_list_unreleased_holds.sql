@@ -1,4 +1,5 @@
--- For the release sweep: cancelled orders whose PaymentIntent is not canceled yet.
+-- For the release sweep: orders that ended, with a PaymentIntent that is not canceled
+-- yet.
 -- This is what catches a cancel that failed after its order was already cancelled.
 -- Not while a capture has no result yet: that has to be found out first.
 create function public.list_unreleased_holds()
@@ -11,7 +12,7 @@ as $$
   select o.id, p.stripe_payment_intent_id
   from public.orders o
   join public.payments p on p.order_id = o.id
-  where o.status = 'cancelled'
+  where o.status in ('cancelled', 'delivery_failed')
     and p.stripe_payment_intent_id is not null
     and p.status <> 'canceled'
     and p.captured_cents = 0

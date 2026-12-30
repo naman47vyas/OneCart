@@ -143,6 +143,8 @@ begin
   values (v_order.customer_id, v_order.id, 'payment_captured',
           'Your payment of ' || public.format_cents(p_captured_cents) || ' was taken. Thank you.',
           'order-' || v_order.id || '-captured');
+  -- Too late for an order that ended in the meantime: it goes back.
+  perform public.refund_ended_order(v_order.id);
   return true;
 end;
 $$;

@@ -67,6 +67,7 @@ func newFixture(t *testing.T) *fixture {
 	f.exec("update orders set payment_deadline = now() + interval '1 day' where status = 'awaiting_payment'")
 	f.exec("update order_slices set response_deadline = now() + interval '1 day' where status = 'pending'")
 	f.exec("update orders set replacement_deadline = now() + interval '1 day' where status = 'open' and replacement_deadline is not null")
+	f.exec("update orders set delivery_deadline = now() + interval '1 day' where status = 'out_for_delivery'")
 	f.exec("update order_slices set handover_deadline = now() + interval '1 day' where status = 'accepted' and handover_deadline is not null")
 	f.exec("update customer_confirmations set response_deadline = now() + interval '1 day' where status = 'pending'")
 	f.exec("update orders set driver_deadline = now() + interval '1 day' where status = 'open' and driver_deadline is not null")

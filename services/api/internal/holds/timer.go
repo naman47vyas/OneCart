@@ -69,6 +69,7 @@ func (t *Timer) releaseHolds(ctx context.Context) {
 			t.expire(ctx, "expire_driver_search")
 			t.expire(ctx, "expire_handovers")
 			t.expire(ctx, "expire_replacement_search")
+			t.expire(ctx, "expire_deliveries")
 		}
 		piIDs, err := t.paymentIntents(ctx, source)
 		if err != nil {

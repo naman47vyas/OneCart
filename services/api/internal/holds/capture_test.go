@@ -136,3 +136,32 @@ func TestHoldGoneAtStripe(t *testing.T) {
 	f.wantPayment("pi_a", "canceled")
 	f.wantLedger("pi_a", "platform_loss 800, shop_payable -800")
 }
+
+// deadlinePassed gives the order a driver, and lets its time to deliver run out.
+func (f *fixture) deadlinePassed(piID string) {
+	f.t.Helper()
+	driver := uuid.NewString()
+	f.exec("insert into auth.users (id, email) values ($1, $2)", driver, driver+"@test.local")
+	f.exec("insert into drivers (user_id, display_name) values ($1, 'Dana')", driver)
+	f.exec(`insert into driver_assignments (order_id, driver_id, driver_name_snapshot)
+		select order_id, $2, 'Dana' from payments where stripe_payment_intent_id = $1`, piID, driver)
+	f.exec("update orders set delivery_deadline = now() where id = (select order_id from payments where stripe_payment_intent_id = $1)", piID)
+}
+
+func TestMissedDelivery(t *testing.T) {
+	f := newFixture(t)
+	f.stripe.status = "requires_capture"
+	f.onItsWay("pi_paid", 800)
+	f.timer.pass(context.Background())
+	f.onItsWay("pi_unpaid", 500)
+	f.deadlinePassed("pi_paid")
+	f.deadlinePassed("pi_unpaid")
+
+	f.timer.pass(context.Background())
+	f.want("orders", "select string_agg(status, ',') from orders where customer_id = '"+f.user+"'", "delivery_failed,delivery_failed")
+	f.want("refunds", `select string_agg(p.stripe_payment_intent_id || ' ' || r.status || ' ' || r.amount_cents, ',')
+		from refunds r join payments p on p.id = r.payment_id where p.stripe_payment_intent_id in ('pi_paid', 'pi_unpaid')`, "pi_paid pending 800")
+	f.wantCaptures("pi_paid 800 capture-1") // the other one is not charged any more
+	f.wantCalls("pi_unpaid cancel-1")
+	f.wantLedger("pi_unpaid", "platform_loss 500, shop_payable -500")
+}
