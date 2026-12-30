@@ -120,7 +120,7 @@ select ok(has_function_privilege('service_role', 'public.expire_slice_responses(
   and not has_function_privilege('authenticated', 'public.expire_slice_responses()', 'EXECUTE'), 'only the backend runs the job');
 select ok(not bool_or(has_function_privilege(r, f, 'EXECUTE')), 'the helpers are internal')
 from unnest(array['authenticated', 'service_role']) r,
-     unnest(array['public.settle_slice_responses(uuid)', 'public.slice_total_cents(uuid)', 'public.format_cents(integer)']) f;
+     unnest(array['public.settle_slice_responses(uuid, text)', 'public.slice_total_cents(uuid)', 'public.format_cents(integer)']) f;
 
 select * from finish();
 rollback;
