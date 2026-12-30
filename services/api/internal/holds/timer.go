@@ -16,8 +16,8 @@ type database interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-// Timer cancels unpaid orders at their deadline and releases holds that are still
-// waiting to be released.
+// Timer cancels unpaid orders at their deadline, times out shops that did not
+// respond, and releases holds that are still waiting to be released.
 type Timer struct {
 	db       database
 	stripe   stripeClient
@@ -48,6 +48,11 @@ func (t *Timer) pass(ctx context.Context) {
 	// that just failed; those wait for the next pass.
 	tried := map[string]bool{}
 	for _, source := range []string{"expire_unpaid_orders", "list_unreleased_holds"} {
+		if source == "list_unreleased_holds" {
+			// Before the sweep: an order that no shop accepted is cancelled here,
+			// and its hold is then released in the same pass.
+			t.expireSliceResponses(ctx)
+		}
 		piIDs, err := t.paymentIntents(ctx, source)
 		if err != nil {
 			slog.Error("timer query failed", "function", source, "err", err)
@@ -65,6 +70,15 @@ func (t *Timer) pass(ctx context.Context) {
 				slog.Error("hold not released, will retry", "object_id", piID, "source", source, "err", err)
 			}
 		}
+	}
+}
+
+func (t *Timer) expireSliceResponses(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	var expired int
+	if err := t.db.QueryRow(ctx, "select count(*) from public.expire_slice_responses()").Scan(&expired); err != nil {
+		slog.Error("timer query failed", "function", "expire_slice_responses", "err", err)
 	}
 }
 

@@ -62,6 +62,7 @@ func newFixture(t *testing.T) *fixture {
 	// Orders already in this database must not show up in the results.
 	f.exec("update payments set status = 'canceled' where captured_cents = 0")
 	f.exec("update orders set payment_deadline = now() + interval '1 day' where status = 'awaiting_payment'")
+	f.exec("update order_slices set response_deadline = now() + interval '1 day' where status = 'pending'")
 	f.exec("insert into auth.users (id, email) values ($1, $2)", f.user, f.user+"@test.local")
 	f.exec("insert into customers (user_id, display_name) values ($1, 'A')", f.user)
 	return f
@@ -132,6 +133,22 @@ func TestPass(t *testing.T) {
 
 	f.timer.pass(context.Background())
 	f.wantCalls("pi_expired cancel-1", "pi_leftover cancel-1") // nothing left to do
+}
+
+func TestSilentShopsCancelAndReleaseInOnePass(t *testing.T) {
+	f := newFixture(t)
+	f.order("open", "pi_silent", "1 minute")
+	f.order("open", "pi_waiting", "1 minute")
+	shop := uuid.NewString()
+	f.exec("insert into shops (id, name, pickup_address) values ($1, 'S', 'x')", shop)
+	f.exec(`insert into order_slices (order_id, shop_id, shop_name_snapshot, pickup_address_snapshot, response_deadline)
+		select order_id, $1, 'S', 'x', now() + case stripe_payment_intent_id when 'pi_silent' then interval '0' else interval '1 minute' end
+		from payments where stripe_payment_intent_id in ('pi_silent', 'pi_waiting')`, shop)
+
+	f.timer.pass(context.Background())
+	f.wantCalls("pi_silent cancel-1")
+	f.wantPayment("pi_silent", "canceled")
+	f.want("orders", "select string_agg(status, ',' order by status) from orders where customer_id = '"+f.user+"'", "cancelled,open")
 }
 
 func TestFailedCancelIsRetriedNextPass(t *testing.T) {
