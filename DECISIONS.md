@@ -122,6 +122,10 @@ Cost: The platform really does lose money in the failure cases. But there is no 
 
 - Driver dropout resolves a slice only when no replacement driver will be assigned; otherwise the slice stays pending and its handover deadline pauses, because a shop with no driver to hand to must not time out.
 
+- `ended_at` on a driver assignment freezes what a past driver may still see.
+
+- Customers read `order_events` and `claims` through an RPC, not directly, because those rows hold the login IDs of shop staff, drivers and support.
+
 - Refund status is tracked from `refund.updated` and `refund.failed`, and a success is never reported to the customer until the webhook confirms succeeded.
 
 - Pending → failed triggers an automatic retry, then support escalation
