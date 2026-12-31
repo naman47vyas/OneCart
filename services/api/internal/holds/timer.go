@@ -42,8 +42,13 @@ func NewTimer(db database, stripe timerStripe, interval time.Duration) *Timer {
 func (t *Timer) Run(ctx context.Context) {
 	ticker := time.NewTicker(t.interval)
 	defer ticker.Stop()
+	first := true
 	for {
 		t.pass(ctx)
+		if first {
+			slog.Info("timer made its first pass", "interval", t.interval.String())
+			first = false
+		}
 		select {
 		case <-ctx.Done():
 			return

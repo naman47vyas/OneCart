@@ -20,6 +20,7 @@ type Config struct {
 	Port                int
 	SupabaseURL         string // no trailing slash, exactly as in the tokens' iss
 	StripeSecretKey     string
+	StripeAPIURL        string // empty for Stripe itself; the demo's stand-in otherwise
 	StripeWebhookSecret string
 	TimerInterval       time.Duration
 }
@@ -30,6 +31,7 @@ func Load() (Config, error) {
 		Port:                defaultPort,
 		SupabaseURL:         strings.TrimRight(os.Getenv("SUPABASE_URL"), "/"),
 		StripeSecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
+		StripeAPIURL:        os.Getenv("STRIPE_API_URL"),
 		StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
 		TimerInterval:       defaultTimerInterval,
 	}
@@ -42,6 +44,10 @@ func Load() (Config, error) {
 	}
 	if cfg.StripeSecretKey == "" {
 		return Config{}, errors.New("STRIPE_SECRET_KEY is required")
+	}
+	// A stand-in says yes to everything, so it must never sit behind a live key.
+	if cfg.StripeAPIURL != "" && !strings.HasPrefix(cfg.StripeSecretKey, "sk_test_") {
+		return Config{}, errors.New("STRIPE_API_URL needs a test mode STRIPE_SECRET_KEY")
 	}
 	if cfg.StripeWebhookSecret == "" {
 		return Config{}, errors.New("STRIPE_WEBHOOK_SECRET is required")

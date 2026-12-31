@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib.sh
-need curl jq docker
+need curl jq
 : "${SUPABASE_URL:?}" "${SUPABASE_SERVICE_ROLE_KEY:?}" "${DATABASE_URL:?}"
 
 password=${SEED_PASSWORD:-$(head -c 18 /dev/urandom | base64 | tr '+/' 'xy')}
